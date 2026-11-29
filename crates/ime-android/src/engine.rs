@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ime_core::decoder::{decode_rich_with_user, decode_with_user, CandidateKind, DecoderConfig};
-use ime_core::user_dict::{LearnConfig, LearnDelta, UserMemory};
+use ime_core::user_dict::{is_learnable_english, LearnConfig, LearnDelta, UserMemory};
 use ime_core::{Model, Reranker};
+use ime_ipc::english::suggest_english_candidates_with_learned;
 use ime_ipc::protocol::{WireCandidate, WireCandidateKind};
 use ime_ipc::session::{InputMode, KeyAction, KeyEvent, KeyModifiers, SessionController};
 use serde::Serialize;
@@ -47,6 +48,7 @@ pub struct StatsPayload {
     pub total_steps: u64,
     pub active_vocab_words: usize,
     pub active_oov_words: usize,
+    pub active_english_words: usize,
     pub staged_words: usize,
     pub active_bigrams: usize,
     pub last_latency_ms: f32,
@@ -168,7 +170,24 @@ impl MobileEngine {
         if self.candidates_stale {
             self.candidates_stale = false;
             if self.session.is_composing() {
-                self.refresh_candidates(context_before);
+                if self.session.is_english_composing() {
+                    self.refresh_english_candidates_with_user();
+                } else {
+                    self.refresh_candidates(context_before);
+                }
+            }
+        } else if self.session.is_english_composing() {
+            self.refresh_english_candidates_with_user();
+        }
+    }
+
+    fn refresh_english_candidates_with_user(&mut self) {
+        if self.session.take_english_suggest_needed() {
+            let keys = self.session.keys().to_owned();
+            let learned = self.user.suggest_english_words(&keys, 15);
+            let cands = suggest_english_candidates_with_learned(&keys, &learned, 15);
+            if !cands.is_empty() {
+                self.session.set_candidates(cands);
             }
         }
     }
@@ -285,11 +304,17 @@ impl MobileEngine {
                 context_before.chars().last(),
             )
         } else {
+            let had_locked = self.session.has_locked();
             let raw = self.session.commit_raw_for_passthrough().unwrap_or_default();
+            let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
+                (Some(raw.clone()), Some(raw.clone()))
+            } else {
+                (None, None)
+            };
             KeyAction::Commit {
                 text: raw,
-                learn_keys: None,
-                learn_text: None,
+                learn_keys,
+                learn_text,
             }
         };
         match action {
@@ -353,6 +378,7 @@ impl MobileEngine {
             total_steps: st.total_steps,
             active_vocab_words: st.active_vocab_words,
             active_oov_words: st.active_oov_words,
+            active_english_words: st.active_english_words,
             staged_words: st.staged_words,
             active_bigrams: st.active_bigrams,
             last_latency_ms: self.last_latency_ms,
@@ -389,10 +415,12 @@ impl MobileEngine {
                 let ms = if need_convert && decode {
                     self.candidates_stale = false;
                     self.refresh_candidates(context_before)
+                } else if !need_convert && decode {
+                    self.candidates_stale = false;
+                    self.refresh_english_candidates_with_user();
+                    0.0
                 } else {
-                    if need_convert {
-                        self.candidates_stale = true;
-                    }
+                    self.candidates_stale = true;
                     0.0
                 };
                 self.snapshot("update", None, false, ms)
@@ -475,7 +503,11 @@ impl MobileEngine {
     }
 
     fn record_learning(&mut self, keys: &str, text: &str, context_before: &str) {
-        let (base_top1, cur_top1) = if self.last_keys == keys && !keys.is_empty() {
+        let (base_top1, cur_top1) = if text.is_ascii() {
+            self.last_base_top1 = None;
+            self.last_current_top1 = None;
+            (None, None)
+        } else if self.last_keys == keys && !keys.is_empty() {
             (self.last_base_top1.take(), self.last_current_top1.take())
         } else if !keys.is_empty() {
             let active_reranker = if self.use_reranker {
@@ -623,5 +655,69 @@ mod tests {
         assert_eq!(committed.action, "commit");
         assert_eq!(committed.commit_text.as_deref(), Some("测试"));
         assert!(!committed.composing);
+    }
+
+    #[test]
+    fn mobile_engine_learns_and_predicts_long_english_and_identifiers() {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("models")
+            .join("ime_model.bin");
+        if !model_path.is_file() {
+            return;
+        }
+        let model = Arc::new(ime_core::Model::load(&model_path).expect("load model"));
+        let mut eng = MobileEngine::from_parts(model, None);
+
+        // 1. Type `antigravity` twice (Chinese mode non-pinyin -> Space commits raw and learns).
+        for _ in 0..2 {
+            for ch in "antigravity".chars() {
+                eng.handle_char(ch, false, "");
+            }
+            let c = eng.handle_special_key(1, "");
+            assert_eq!(c.action, "commit");
+            assert_eq!(c.commit_text.as_deref(), Some("antigravity"));
+        }
+        assert_eq!(eng.stats().active_english_words, 1);
+
+        // 3rd time:
+        // - valid Chinese abbrev prefix `antig` (`an'ti'g`) keeps Chinese #1 and surfaces `antigravity` in top 3.
+        // - non-pinyin prefix `antigrav` (`v` is unreachable as Chinese) surfaces `antigravity` directly at #1.
+        let mut pred = eng.handle_char('a', false, "");
+        for ch in "ntig".chars() {
+            pred = eng.handle_char(ch, false, "");
+        }
+        assert!(
+            pred.candidates.iter().take(3).any(|c| c == "antigravity"),
+            "expected antigravity in top 3 for 'antig', got {:?}",
+            pred.candidates
+        );
+        for ch in "rav".chars() {
+            pred = eng.handle_char(ch, false, "");
+        }
+        assert_eq!(
+            pred.candidates.first().map(String::as_str),
+            Some("antigravity"),
+            "got {:?}",
+            pred.candidates
+        );
+        let picked = eng.handle_special_key(1, "");
+        assert_eq!(picked.commit_text.as_deref(), Some("antigravity"));
+
+        // 2. Identifier `user_dict` via `_` connector (English composing path).
+        for _ in 0..2 {
+            for ch in "user_dict".chars() {
+                eng.handle_char(ch, false, "");
+            }
+            let c = eng.handle_special_key(1, "");
+            assert_eq!(c.commit_text.as_deref(), Some("user_dict"));
+        }
+        let mut id_pred = eng.handle_char('u', false, "");
+        for ch in "ser_".chars() {
+            id_pred = eng.handle_char(ch, false, "");
+        }
+        assert_eq!(id_pred.candidates.get(0).map(String::as_str), Some("user_"));
+        assert_eq!(id_pred.candidates.get(1).map(String::as_str), Some("user_dict"));
     }
 }

@@ -45,6 +45,8 @@ pub struct ImeConfig {
     pub theme: ThemeMode,
     pub layout: CandidateLayout,
     pub highlight_style: HighlightStyle,
+    /// Custom candidate-highlight accent color as `#RRGGBB`; empty keeps the monochrome default.
+    pub accent_color: String,
     pub font_family: String,
     pub font_size: i32,
     pub selected_weight: u16,
@@ -66,6 +68,7 @@ impl Default for ImeConfig {
             theme: ThemeMode::Auto,
             layout: CandidateLayout::Horizontal,
             highlight_style: HighlightStyle::Subtle,
+            accent_color: String::new(),
             font_family: String::new(),
             font_size: 15,
             selected_weight: 400,
@@ -95,7 +98,15 @@ impl ImeConfig {
             600
         };
         self.font_family = self.font_family.trim().to_owned();
+        self.accent_color = parse_hex_color(&self.accent_color)
+            .map(format_hex_color)
+            .unwrap_or_default();
         self
+    }
+
+    /// Parsed accent color, or `None` for the default monochrome highlight.
+    pub fn accent_rgb(&self) -> Option<Rgb8> {
+        parse_hex_color(&self.accent_color)
     }
 
     pub fn default_config_path() -> PathBuf {
@@ -149,9 +160,209 @@ impl ImeConfig {
     }
 }
 
+/// Plain `(r, g, b)` triple used by the shared accent-color helpers.
+pub type Rgb8 = (u8, u8, u8);
+
+/// Accent presets offered by the settings UIs: `(label, #RRGGBB)`.
+pub const ACCENT_PRESETS: &[(&str, &str)] = &[
+    ("蓝", "#2563EB"),
+    ("靛", "#4F46E5"),
+    ("紫", "#9333EA"),
+    ("粉", "#DB2777"),
+    ("红", "#DC2626"),
+    ("橙", "#EA580C"),
+    ("绿", "#16A34A"),
+    ("青", "#0D9488"),
+];
+
+/// Accepts `#RGB`, `#RRGGBB`, with or without the leading `#`.
+pub fn parse_hex_color(raw: &str) -> Option<Rgb8> {
+    let hex = raw.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let nib = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok();
+    match hex.len() {
+        3 => Some((nib(0)? * 17, nib(1)? * 17, nib(2)? * 17)),
+        6 => Some((
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        )),
+        _ => None,
+    }
+}
+
+pub fn format_hex_color(c: Rgb8) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+/// Linear blend from `a` (t = 0) to `b` (t = 1).
+pub fn mix_rgb(a: Rgb8, b: Rgb8, t: f32) -> Rgb8 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8;
+    (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+}
+
+/// WCAG relative luminance.
+pub fn relative_luminance(c: Rgb8) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.040_45 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+}
+
+pub fn contrast_ratio(a: Rgb8, b: Rgb8) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Pushes `fg` toward black or white (whichever is farther from `bg`) until it reaches `ratio`.
+pub fn ensure_contrast(fg: Rgb8, bg: Rgb8, ratio: f32) -> Rgb8 {
+    if contrast_ratio(fg, bg) >= ratio {
+        return fg;
+    }
+    let target = if contrast_ratio((0, 0, 0), bg) >= contrast_ratio((255, 255, 255), bg) {
+        (0, 0, 0)
+    } else {
+        (255, 255, 255)
+    };
+    for step in 1..=20 {
+        let c = mix_rgb(fg, target, step as f32 / 20.0);
+        if contrast_ratio(c, bg) >= ratio {
+            return c;
+        }
+    }
+    target
+}
+
+/// Text color (near-white or near-black) that reads best on `bg`.
+pub fn readable_on(bg: Rgb8) -> Rgb8 {
+    let light = (0xFF, 0xFF, 0xFF);
+    let dark = (0x0A, 0x0A, 0x0A);
+    if contrast_ratio(light, bg) >= contrast_ratio(dark, bg) {
+        light
+    } else {
+        dark
+    }
+}
+
+/// Candidate-window colors that change when a custom accent is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentHighlight {
+    pub sel_bg: Rgb8,
+    pub sel_border: Option<Rgb8>,
+    pub sel_fg: Rgb8,
+    pub sel_index: Rgb8,
+    pub caret: Rgb8,
+    /// Panel outline lightly tinted toward the accent.
+    pub border: Rgb8,
+    /// Tinted "中" mode badge.
+    pub badge_bg: Rgb8,
+    pub badge_border: Rgb8,
+    pub badge_fg: Rgb8,
+    /// Solid accent fill (English mode badge, primary buttons) and its text color.
+    pub solid_bg: Rgb8,
+    pub solid_fg: Rgb8,
+}
+
+/// Derives the selected-candidate pill and caret colors from an accent so that
+/// text stays readable for any user-picked color in both light and dark panels.
+pub fn accent_highlight(
+    accent: Rgb8,
+    panel_bg: Rgb8,
+    panel_border: Rgb8,
+    is_light: bool,
+    style: HighlightStyle,
+) -> AccentHighlight {
+    let caret = ensure_contrast(accent, panel_bg, 3.0);
+    let (tint_t, edge_t) = if is_light { (0.10, 0.38) } else { (0.20, 0.48) };
+    let badge_bg = mix_rgb(panel_bg, accent, tint_t);
+    let common = AccentHighlight {
+        sel_bg: panel_bg,
+        sel_border: None,
+        sel_fg: accent,
+        sel_index: accent,
+        caret,
+        border: mix_rgb(panel_border, accent, if is_light { 0.30 } else { 0.40 }),
+        badge_bg,
+        badge_border: mix_rgb(panel_bg, accent, edge_t),
+        badge_fg: ensure_contrast(accent, badge_bg, 4.5),
+        solid_bg: accent,
+        solid_fg: readable_on(accent),
+    };
+    match style {
+        HighlightStyle::Subtle => {
+            let (bg_t, border_t) = if is_light { (0.10, 0.42) } else { (0.20, 0.55) };
+            let sel_bg = mix_rgb(panel_bg, accent, bg_t);
+            let sel_fg = ensure_contrast(accent, sel_bg, 4.5);
+            AccentHighlight {
+                sel_bg,
+                sel_border: Some(mix_rgb(panel_bg, accent, border_t)),
+                sel_fg,
+                sel_index: mix_rgb(sel_fg, sel_bg, 0.30),
+                ..common
+            }
+        }
+        HighlightStyle::Inverted => {
+            let sel_fg = readable_on(accent);
+            AccentHighlight {
+                sel_bg: accent,
+                sel_border: None,
+                sel_fg,
+                sel_index: mix_rgb(sel_fg, accent, 0.35),
+                ..common
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_color_parsing_and_normalization() {
+        assert_eq!(parse_hex_color("#2563eb"), Some((0x25, 0x63, 0xEB)));
+        assert_eq!(parse_hex_color("f0a"), Some((0xFF, 0x00, 0xAA)));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#GG0000"), None);
+        assert_eq!(parse_hex_color(""), None);
+
+        let mut cfg = ImeConfig::default();
+        cfg.accent_color = " 2563eb ".into();
+        assert_eq!(cfg.clone().normalized().accent_color, "#2563EB");
+        cfg.accent_color = "blue".into();
+        assert_eq!(cfg.normalized().accent_color, "");
+
+        let legacy = r#"{"theme":"dark"}"#;
+        let parsed = serde_json::from_str::<ImeConfig>(legacy).unwrap().normalized();
+        assert!(parsed.accent_rgb().is_none());
+    }
+
+    #[test]
+    fn accent_highlight_keeps_text_readable() {
+        let white = (0xFF, 0xFF, 0xFF);
+        let black = (0x0A, 0x0A, 0x0A);
+        for &(_, hex) in ACCENT_PRESETS.iter().chain([("", "#FFFF00"), ("", "#111111")].iter()) {
+            let accent = parse_hex_color(hex).unwrap();
+            for (bg, light) in [(white, true), (black, false)] {
+                for style in [HighlightStyle::Subtle, HighlightStyle::Inverted] {
+                    let hl = accent_highlight(accent, bg, bg, light, style);
+                    assert!(contrast_ratio(hl.sel_fg, hl.sel_bg) >= 4.4, "{hex} {light} {style:?}");
+                    assert!(contrast_ratio(hl.badge_fg, hl.badge_bg) >= 4.4, "{hex} badge {light}");
+                    assert!(contrast_ratio(hl.solid_fg, hl.solid_bg) >= 3.0, "{hex} solid");
+                    assert!(contrast_ratio(hl.caret, bg) >= 2.9, "{hex} caret {light}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_json_without_cs_ai_boost_defaults_to_false() {

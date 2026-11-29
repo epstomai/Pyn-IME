@@ -270,19 +270,20 @@ pub fn decode_with_user(
     if limit == 0 || keys.is_empty() {
         return DecodeOutcome::default();
     }
+    let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
     let dag = build_dag(keys);
     if dag.len == 0 {
-        return DecodeOutcome::default();
+        return learned_english_plain_outcome(active_user, keys, limit).unwrap_or_default();
     }
 
-    let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
     let ctx = model.context_state(context_text);
     let eff_eos = effective_eos_weight(&dag, ctx.has_context, cfg);
 
     // Fast path when the entire input is unambiguously one syllable or one single-letter abbrev.
-    if let Some(outcome) =
+    if let Some(mut outcome) =
         try_decode_single_unit(model, reranker, &dag, &ctx, context_text, eff_eos, limit, cfg)
     {
+        inject_learned_english_plain(active_user, keys, limit, &mut outcome.candidates);
         return outcome;
     }
 
@@ -290,7 +291,7 @@ pub fn decode_with_user(
     let beam_res = run_beam_search(model, &dag, &ctx, active_user, &spans_to, &oov_pool, cfg);
     let finals = &beam_res.beams[dag.len];
     if finals.is_empty() {
-        return DecodeOutcome::default();
+        return learned_english_plain_outcome(active_user, keys, limit).unwrap_or_default();
     }
     let mut rev_buf = Vec::with_capacity(dag.len + 2);
     let scored = score_beam_candidates(
@@ -303,6 +304,7 @@ pub fn decode_with_user(
     );
     let mut outcome = finalize_candidates(reranker, context_text, scored, limit, cfg);
     apply_staged_oov_for_dag(&dag, active_user, limit, &mut outcome);
+    inject_learned_english_plain(active_user, keys, limit, &mut outcome.candidates);
     outcome
 }
 
@@ -318,12 +320,12 @@ pub fn decode_rich_with_user(
     if limit == 0 || keys.is_empty() {
         return RichDecodeOutcome::default();
     }
+    let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
     let dag = build_dag(keys);
     if dag.len == 0 {
-        return RichDecodeOutcome::default();
+        return learned_english_rich_outcome(active_user, keys, limit).unwrap_or_default();
     }
 
-    let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
     let ctx = model.context_state(context_text);
     let eff_eos = effective_eos_weight(&dag, ctx.has_context, cfg);
 
@@ -331,8 +333,8 @@ pub fn decode_rich_with_user(
     if let Some(outcome) =
         try_decode_single_unit(model, reranker, &dag, &ctx, context_text, eff_eos, limit, cfg)
     {
-        let full_candidates = outcome.candidates.clone();
-        let items = outcome
+        let mut full_candidates = outcome.candidates.clone();
+        let mut items: Vec<CandidateItem> = outcome
             .candidates
             .into_iter()
             .map(|text| CandidateItem {
@@ -341,12 +343,21 @@ pub fn decode_rich_with_user(
                 kind: CandidateKind::Full,
             })
             .collect();
+        let mut first_char_offset = Some(0);
+        inject_learned_english_rich(
+            active_user,
+            keys,
+            limit,
+            &mut items,
+            &mut full_candidates,
+            &mut first_char_offset,
+        );
         return RichDecodeOutcome {
             items,
             full_candidates,
             base_top1: outcome.base_top1,
             segmented_preedit: keys.to_owned(),
-            first_char_offset: Some(0),
+            first_char_offset,
             first_syllable_len: keys.len(),
         };
     }
@@ -379,8 +390,8 @@ pub fn decode_rich_with_user(
             cfg,
         );
         apply_staged_oov_for_dag(&dag, active_user, limit, &mut outcome);
-        let full_candidates = outcome.candidates.clone();
-        let items = outcome
+        let mut full_candidates = outcome.candidates.clone();
+        let mut items: Vec<CandidateItem> = outcome
             .candidates
             .into_iter()
             .map(|text| CandidateItem {
@@ -389,12 +400,21 @@ pub fn decode_rich_with_user(
                 kind: CandidateKind::Full,
             })
             .collect();
+        let mut first_char_offset = Some(0);
+        inject_learned_english_rich(
+            active_user,
+            keys,
+            limit,
+            &mut items,
+            &mut full_candidates,
+            &mut first_char_offset,
+        );
         return RichDecodeOutcome {
             items,
             full_candidates,
             base_top1: outcome.base_top1,
             segmented_preedit: keys.to_owned(),
-            first_char_offset: Some(0),
+            first_char_offset,
             first_syllable_len: keys.len(),
         };
     }
@@ -454,6 +474,9 @@ pub fn decode_rich_with_user(
 
     let finals = &beam_res.beams[dag.len];
     if finals.is_empty() || is_likely_non_pinyin(model, &dag, &beam_res, &oov_pool, keys) {
+        if let Some(eng_out) = learned_english_rich_outcome(active_user, keys, limit) {
+            return eng_out;
+        }
         return RichDecodeOutcome {
             items: Vec::new(),
             full_candidates: Vec::new(),
@@ -723,11 +746,20 @@ pub fn decode_rich_with_user(
         }
     }
 
-    let first_char_offset = if char_offset < items.len() {
+    let mut first_char_offset = if char_offset < items.len() {
         Some(char_offset)
     } else {
         None
     };
+
+    inject_learned_english_rich(
+        active_user,
+        keys,
+        limit,
+        &mut items,
+        &mut full_candidates,
+        &mut first_char_offset,
+    );
 
     RichDecodeOutcome {
         items,
@@ -736,6 +768,138 @@ pub fn decode_rich_with_user(
         segmented_preedit,
         first_char_offset,
         first_syllable_len,
+    }
+}
+
+fn learned_english_plain_outcome(
+    active_user: Option<&UserMemory>,
+    keys: &str,
+    limit: usize,
+) -> Option<DecodeOutcome> {
+    if limit == 0 || keys.len() < 2 || keys.contains('\'') {
+        return None;
+    }
+    let user_mem = active_user?;
+    let mut learned = user_mem.suggest_english_words(keys, limit.min(8));
+    if learned.is_empty() {
+        return None;
+    }
+    if !learned.iter().any(|w| w == keys) && learned.len() < limit {
+        learned.push(keys.to_owned());
+    }
+    learned.truncate(limit);
+    Some(DecodeOutcome {
+        candidates: learned,
+        base_top1: None,
+    })
+}
+
+fn learned_english_rich_outcome(
+    active_user: Option<&UserMemory>,
+    keys: &str,
+    limit: usize,
+) -> Option<RichDecodeOutcome> {
+    let plain = learned_english_plain_outcome(active_user, keys, limit)?;
+    let full_candidates = plain.candidates.clone();
+    let items = plain
+        .candidates
+        .into_iter()
+        .map(|text| CandidateItem {
+            text,
+            consumed_len: keys.len(),
+            kind: CandidateKind::Full,
+        })
+        .collect();
+    Some(RichDecodeOutcome {
+        items,
+        full_candidates,
+        base_top1: None,
+        segmented_preedit: keys.to_owned(),
+        first_char_offset: None,
+        first_syllable_len: 0,
+    })
+}
+
+fn inject_learned_english_plain(
+    active_user: Option<&UserMemory>,
+    keys: &str,
+    limit: usize,
+    candidates: &mut Vec<String>,
+) {
+    if limit < 2 || keys.len() < 3 || keys.contains('\'') || candidates.is_empty() {
+        return;
+    }
+    let Some(user_mem) = active_user else {
+        return;
+    };
+    let learned = user_mem.suggest_english_words(keys, 2);
+    if learned.is_empty() {
+        return;
+    }
+    let mut insert_at = candidates.len().min(2);
+    for w in learned {
+        if candidates.iter().any(|c| c == &w) {
+            continue;
+        }
+        candidates.insert(insert_at, w);
+        insert_at += 1;
+    }
+    candidates.truncate(limit);
+}
+
+fn inject_learned_english_rich(
+    active_user: Option<&UserMemory>,
+    keys: &str,
+    limit: usize,
+    items: &mut Vec<CandidateItem>,
+    full_candidates: &mut Vec<String>,
+    first_char_offset: &mut Option<usize>,
+) {
+    if limit < 2 || keys.len() < 3 || keys.contains('\'') || items.is_empty() {
+        return;
+    }
+    let Some(user_mem) = active_user else {
+        return;
+    };
+    let learned = user_mem.suggest_english_words(keys, 2);
+    if learned.is_empty() {
+        return;
+    }
+
+    let full_count = items
+        .iter()
+        .take_while(|it| it.kind == CandidateKind::Full)
+        .count();
+    let mut item_insert_at = full_count.min(2);
+    let mut full_insert_at = full_candidates.len().min(2);
+    let mut inserted_items = 0usize;
+
+    for w in learned {
+        if !items.iter().any(|it| it.text == w) && items.len() < limit {
+            items.insert(
+                item_insert_at,
+                CandidateItem {
+                    text: w.clone(),
+                    consumed_len: keys.len(),
+                    kind: CandidateKind::Full,
+                },
+            );
+            item_insert_at += 1;
+            inserted_items += 1;
+        }
+        if !full_candidates.iter().any(|c| c == &w) && full_candidates.len() < limit {
+            full_candidates.insert(full_insert_at, w);
+            full_insert_at += 1;
+        }
+    }
+
+    if inserted_items > 0 {
+        let base_insert_pos = item_insert_at - inserted_items;
+        if let Some(off) = first_char_offset.as_mut() {
+            if base_insert_pos <= *off {
+                *off += inserted_items;
+            }
+        }
     }
 }
 

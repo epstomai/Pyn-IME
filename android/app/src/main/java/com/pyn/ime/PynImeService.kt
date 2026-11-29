@@ -1,6 +1,7 @@
 package com.pyn.ime
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
@@ -44,6 +45,10 @@ class PynImeService : InputMethodService() {
     private var bodyContainer: FrameLayout? = null
 
     // UI thread state.
+    private var appliedAccent: Int? = null
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == Prefs.KEY_ACCENT_COLOR) mainHandler.post { applyAccentIfChanged() }
+    }
     private var isChineseMode: Boolean = true
     private var showingSymbols: Boolean = false
 
@@ -73,11 +78,13 @@ class PynImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        prefs.registerListener(prefsListener)
         ModelManager.addListener(modelListener)
         ModelManager.ensureInitialized(this)
     }
 
     override fun onDestroy() {
+        prefs.unregisterListener(prefsListener)
         ModelManager.removeListener(modelListener)
         worker.post { if (NativeEngine.isReady()) NativeEngine.saveUserDict() }
         worker.quitSafely()
@@ -432,12 +439,26 @@ class PynImeService : InputMethodService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        refreshThemeViews()
+    }
+
+    private fun refreshThemeViews() {
         candidateBar?.refreshTheme()
         qwertyView?.refreshTheme()
         symbolView?.refreshTheme()
     }
 
+    /** Re-themes the views when the accent changed (settings page, possibly while visible). */
+    private fun applyAccentIfChanged() {
+        val accent = prefs.accentColor
+        if (appliedAccent != accent) {
+            appliedAccent = accent
+            refreshThemeViews()
+        }
+    }
+
     private fun applyPrefsToViews() {
+        applyAccentIfChanged()
         qwertyView?.hapticEnabled = prefs.hapticEnabled
         qwertyView?.keyPreviewEnabled = prefs.keyPreviewEnabled
         symbolView?.hapticEnabled = prefs.hapticEnabled

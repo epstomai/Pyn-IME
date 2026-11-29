@@ -72,6 +72,7 @@ pub struct LearnConfig {
     pub enabled: bool,
     pub min_confirm_count: f32,
     pub min_bigram_confirm: f32,
+    pub min_english_confirm: f32,
     pub vocab_base_boost: f32,
     pub vocab_log_slope: f32,
     pub max_vocab_boost: f32,
@@ -86,6 +87,7 @@ pub struct LearnConfig {
     pub undo_strike_penalty: f32,
     pub max_words: usize,
     pub max_bigrams: usize,
+    pub max_english_words: usize,
 }
 
 impl Default for LearnConfig {
@@ -94,6 +96,7 @@ impl Default for LearnConfig {
             enabled: true,
             min_confirm_count: 1.5,
             min_bigram_confirm: 1.5,
+            min_english_confirm: 1.5,
             vocab_base_boost: 4.5,
             vocab_log_slope: 1.0,
             max_vocab_boost: 7.0,
@@ -108,6 +111,7 @@ impl Default for LearnConfig {
             undo_strike_penalty: 1.0,
             max_words: 8192,
             max_bigrams: 16384,
+            max_english_words: 2048,
         }
     }
 }
@@ -133,11 +137,21 @@ pub struct UserBigramEntry {
     pub last_step: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct UserEnglishEntry {
+    pub word: String,
+    pub lower: String,
+    pub count: f32,
+    pub last_step: u64,
+    pub undo_strikes: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserStats {
     pub total_steps: u64,
     pub active_vocab_words: usize,
     pub active_oov_words: usize,
+    pub active_english_words: usize,
     pub staged_words: usize,
     pub active_bigrams: usize,
 }
@@ -160,6 +174,12 @@ pub struct WordChange {
     pub eligible_non_base: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct EnglishChange {
+    pub lower: String,
+    pub prev_entry: Option<UserEnglishEntry>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LearnDelta {
     pub prev_step: u64,
@@ -167,6 +187,7 @@ pub struct LearnDelta {
     pub self_heal_change: Option<((u64, String), Option<UserWordEntry>)>,
     pub bigram_change: Option<((u32, String), Option<UserBigramEntry>)>,
     pub flushed_compose_change: Option<((u64, String), Option<UserWordEntry>)>,
+    pub english_change: Option<EnglishChange>,
     pub prev_compose_run: Vec<(String, String)>,
 }
 
@@ -178,6 +199,7 @@ pub struct UserMemory {
     by_key: HashMap<u64, Vec<String>>,
     bigrams: HashMap<u32, Vec<UserBigramEntry>>,
     bigram_total: usize,
+    english_words: HashMap<String, UserEnglishEntry>,
     compose_run: Vec<(String, String)>,
 }
 
@@ -196,6 +218,7 @@ impl UserMemory {
             by_key: HashMap::new(),
             bigrams: HashMap::new(),
             bigram_total: 0,
+            english_words: HashMap::new(),
             compose_run: Vec::new(),
         }
     }
@@ -213,7 +236,7 @@ impl UserMemory {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.bigrams.is_empty()
+        self.words.is_empty() && self.bigrams.is_empty() && self.english_words.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -222,6 +245,7 @@ impl UserMemory {
         self.by_key.clear();
         self.bigrams.clear();
         self.bigram_total = 0;
+        self.english_words.clear();
         self.compose_run.clear();
     }
 
@@ -233,6 +257,12 @@ impl UserMemory {
     #[inline]
     fn effective_threshold(&self, entry: &UserWordEntry) -> f32 {
         self.config.min_confirm_count
+            + (entry.undo_strikes as f32 * self.config.undo_strike_penalty).min(3.0)
+    }
+
+    #[inline]
+    fn effective_english_threshold(&self, entry: &UserEnglishEntry) -> f32 {
+        self.config.min_english_confirm
             + (entry.undo_strikes as f32 * self.config.undo_strike_penalty).min(3.0)
     }
 
@@ -352,6 +382,14 @@ impl UserMemory {
                 stats.staged_words += 1;
             }
         }
+        for entry in self.english_words.values() {
+            let eff = self.decayed_count(entry.count, entry.last_step);
+            if eff >= self.effective_english_threshold(entry) {
+                stats.active_english_words += 1;
+            } else if entry.count > 0.0 {
+                stats.staged_words += 1;
+            }
+        }
         for bucket in self.bigrams.values() {
             for e in bucket {
                 if self.bigram_boost(e) > 0.0 {
@@ -380,6 +418,81 @@ impl UserMemory {
             .collect();
         rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         rows
+    }
+
+    pub fn active_english_words_summary(&self) -> Vec<(String, f32)> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let mut rows: Vec<(String, f32)> = self
+            .english_words
+            .values()
+            .filter_map(|e| {
+                let eff = self.decayed_count(e.count, e.last_step);
+                if eff >= self.effective_english_threshold(e) {
+                    Some((e.word.clone(), eff))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows
+    }
+
+    pub fn suggest_english_words(&self, raw_keys: &str, max_results: usize) -> Vec<String> {
+        if !self.config.enabled
+            || self.english_words.is_empty()
+            || raw_keys.len() < 2
+            || max_results == 0
+            || !raw_keys.bytes().all(is_english_token_byte)
+        {
+            return Vec::new();
+        }
+
+        let bytes = raw_keys.as_bytes();
+        let has_internal_upper = bytes[1..].iter().any(|b| b.is_ascii_uppercase());
+        let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+        let case_sensitive = has_internal_upper && has_lower;
+        let lower_keys = raw_keys.to_ascii_lowercase();
+
+        let mut scored: Vec<(bool, f32, u64, String)> = Vec::new();
+        for entry in self.english_words.values() {
+            let eff = self.decayed_count(entry.count, entry.last_step);
+            if eff < self.effective_english_threshold(entry) {
+                continue;
+            }
+            let matched = if case_sensitive {
+                entry.word.starts_with(raw_keys)
+            } else {
+                entry.lower.starts_with(&lower_keys)
+            };
+            if !matched {
+                continue;
+            }
+            let exact_lower = entry.lower == lower_keys;
+            let styled = apply_learned_case_style(&entry.word, raw_keys);
+            scored.push((exact_lower, eff, entry.last_step, styled));
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.len().cmp(&b.3.len()))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut out = Vec::with_capacity(max_results.min(scored.len()));
+        for (_, _, _, word) in scored {
+            if !out.contains(&word) {
+                out.push(word);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn flush_compose_run(&mut self, model: &Model) {
@@ -446,6 +559,20 @@ impl UserMemory {
                 delta.flushed_compose_change = self.try_stage_compose_run(model);
             }
             self.compose_run.clear();
+        }
+
+        if text.is_ascii() {
+            if is_learnable_english(text) {
+                let lower = text.to_ascii_lowercase();
+                let prev_entry = self.english_words.get(&lower).cloned();
+                delta.english_change = Some(EnglishChange {
+                    lower: lower.clone(),
+                    prev_entry,
+                });
+                self.increment_english_entry(lower, text, 1.0);
+                self.evict_english_if_needed();
+            }
+            return delta;
         }
 
         // G1: only learn multi-char (2..=6) pure-Hanzi phrases; single chars are frozen.
@@ -556,6 +683,39 @@ impl UserMemory {
         if let Some((key, prev_opt)) = delta.self_heal_change {
             self.restore_word_entry(key, prev_opt);
         }
+        if let Some(ec) = delta.english_change {
+            let lower = ec.lower;
+            match ec.prev_entry {
+                Some(prev) => {
+                    self.english_words.insert(lower.clone(), prev);
+                }
+                None => {
+                    self.english_words.remove(&lower);
+                }
+            }
+            let now_step = self.step;
+            let half_life = self.config.decay_half_life;
+            let demote = self.config.undo_demote_step;
+            if let Some(entry) = self.english_words.get_mut(&lower) {
+                let cur = decayed_count(entry.count, entry.last_step, now_step, half_life);
+                entry.count = (cur - demote).max(0.0);
+                entry.last_step = now_step;
+                entry.undo_strikes = entry.undo_strikes.saturating_add(1);
+            } else {
+                // Reconstruct minimal strike entry; wait until another clean commit sets casing,
+                // or store `lower` as placeholder with count=0.0 until cleanly committed again.
+                self.english_words.insert(
+                    lower.clone(),
+                    UserEnglishEntry {
+                        word: lower.clone(),
+                        lower,
+                        count: 0.0,
+                        last_step: now_step,
+                        undo_strikes: 1,
+                    },
+                );
+            }
+        }
         if let Some(wc) = delta.word_change {
             let key = wc.key;
             self.restore_word_entry(key.clone(), wc.prev_entry);
@@ -633,6 +793,23 @@ impl UserMemory {
                 w,
                 "B\t{}\t{}\t{:.6}\t{}",
                 bg.prev_word, bg.word, bg.count, bg.last_step
+            )?;
+        }
+
+        let mut engs: Vec<&UserEnglishEntry> = self.english_words.values().collect();
+        engs.sort_by(|a, b| {
+            b.count
+                .total_cmp(&a.count)
+                .then_with(|| a.lower.cmp(&b.lower))
+        });
+        for e in engs {
+            if e.count <= 0.0 && e.undo_strikes == 0 {
+                continue;
+            }
+            writeln!(
+                w,
+                "E\t{}\t{:.6}\t{}\t{}",
+                e.word, e.count, e.last_step, e.undo_strikes
             )?;
         }
         w.flush()
@@ -757,11 +934,36 @@ impl UserMemory {
                         }
                     }
                 }
+                Some("E") if cols.len() >= 5 => {
+                    let word = cols[1].trim();
+                    if !is_learnable_english(word) {
+                        continue;
+                    }
+                    let Ok(count) = cols[2].parse::<f32>() else {
+                        continue;
+                    };
+                    let Ok(last_step) = cols[3].parse::<u64>() else {
+                        continue;
+                    };
+                    let Ok(undo_strikes) = cols[4].parse::<u32>() else {
+                        continue;
+                    };
+                    let lower = word.to_ascii_lowercase();
+                    let entry = UserEnglishEntry {
+                        word: word.to_owned(),
+                        lower: lower.clone(),
+                        count: count.max(0.0),
+                        last_step,
+                        undo_strikes,
+                    };
+                    mem.english_words.insert(lower, entry);
+                }
                 _ => {}
             }
         }
         mem.evict_words_if_needed();
         mem.evict_bigrams_if_needed();
+        mem.evict_english_if_needed();
         Ok(mem)
     }
 
@@ -987,6 +1189,141 @@ impl UserMemory {
             }
         }
     }
+
+    fn increment_english_entry(&mut self, lower: String, word: &str, delta_count: f32) {
+        let now_step = self.step;
+        let half_life = self.config.decay_half_life;
+        if let Some(entry) = self.english_words.get_mut(&lower) {
+            let cur = decayed_count(entry.count, entry.last_step, now_step, half_life);
+            entry.count = cur + delta_count;
+            entry.last_step = now_step;
+            let new_has_upper = word.bytes().any(|b| b.is_ascii_uppercase());
+            let old_has_upper = entry.word.bytes().any(|b| b.is_ascii_uppercase());
+            if new_has_upper || !old_has_upper {
+                entry.word = word.to_owned();
+            }
+            return;
+        }
+        self.english_words.insert(
+            lower.clone(),
+            UserEnglishEntry {
+                word: word.to_owned(),
+                lower,
+                count: delta_count,
+                last_step: now_step,
+                undo_strikes: 0,
+            },
+        );
+    }
+
+    fn evict_english_if_needed(&mut self) {
+        let max_english = self.config.max_english_words;
+        if max_english == 0 {
+            self.english_words.clear();
+            return;
+        }
+        while self.english_words.len() > max_english {
+            let now_step = self.step;
+            let half_life = self.config.decay_half_life;
+            let victim = self
+                .english_words
+                .iter()
+                .min_by(|a, b| {
+                    let ca = decayed_count(a.1.count, a.1.last_step, now_step, half_life);
+                    let cb = decayed_count(b.1.count, b.1.last_step, now_step, half_life);
+                    ca.total_cmp(&cb)
+                        .then_with(|| a.1.last_step.cmp(&b.1.last_step))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                self.english_words.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_english_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'\'')
+}
+
+#[inline]
+fn is_english_connector(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b'\'')
+}
+
+/// Guarded admissibility filter for long English words & identifiers (`5..=48` ASCII chars).
+/// Rejects short words, whitespace/paths/URLs, hash-like digit soup, and repeated-key spam.
+pub fn is_learnable_english(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !(5..=48).contains(&bytes.len()) {
+        return false;
+    }
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() || !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut alpha_count = 0usize;
+    let mut digit_count = 0usize;
+    let mut unique_alpha_mask = 0u32;
+    let mut prev_connector = false;
+    for &b in bytes {
+        if !is_english_token_byte(b) {
+            return false;
+        }
+        let conn = is_english_connector(b);
+        if conn && prev_connector {
+            return false;
+        }
+        prev_connector = conn;
+        if b.is_ascii_alphabetic() {
+            alpha_count += 1;
+            let bit = b.to_ascii_lowercase() - b'a';
+            unique_alpha_mask |= 1u32 << bit;
+        } else if b.is_ascii_digit() {
+            digit_count += 1;
+        }
+    }
+    alpha_count >= 4
+        && digit_count <= 4
+        && alpha_count * 2 >= bytes.len()
+        && unique_alpha_mask.count_ones() >= 3
+}
+
+/// Formats a learned English word to match the user's current prefix casing while preserving
+/// learned proper nouns, CamelCase, and uppercase identifiers.
+pub fn apply_learned_case_style(stored_word: &str, raw_keys: &str) -> String {
+    if stored_word.starts_with(raw_keys) {
+        return stored_word.to_owned();
+    }
+    let raw_bytes = raw_keys.as_bytes();
+    let alpha_count = raw_bytes.iter().filter(|b| b.is_ascii_alphabetic()).count();
+    let any_lower = raw_bytes.iter().any(|b| b.is_ascii_lowercase());
+    if alpha_count >= 2 && !any_lower {
+        return stored_word.to_ascii_uppercase();
+    }
+    if stored_word.bytes().any(|b| b.is_ascii_uppercase()) {
+        return stored_word.to_owned();
+    }
+    let title_case = raw_bytes.first().is_some_and(|b| b.is_ascii_uppercase())
+        && raw_bytes[1..].iter().all(|b| !b.is_ascii_uppercase());
+    if title_case {
+        let mut s = String::with_capacity(stored_word.len());
+        let mut chars = stored_word.chars();
+        if let Some(first) = chars.next() {
+            s.push(first.to_ascii_uppercase());
+            s.push_str(chars.as_str());
+        }
+        return s;
+    }
+    stored_word.to_owned()
 }
 
 #[inline]
@@ -1417,5 +1754,99 @@ mod tests {
         assert_eq!(reloaded_active.len(), 1);
         assert_eq!(reloaded_active[0].word, "林子轩");
         assert!((reloaded_active[0].boost - active[0].boost).abs() < 1e-4);
+    }
+
+    #[test]
+    fn long_english_guardrails_learning_case_undo_and_persistence() {
+        let model = make_user_test_model();
+        let mut mem = UserMemory::default();
+
+        // Guardrails: short words, paths/URLs, hash/digits, repeated-letter spam are rejected.
+        for bad in [
+            "rust",
+            "test",
+            "12345",
+            "http://a.cn",
+            "src/main.rs",
+            "a1b2c3d4e5",
+            "aaaaa",
+            "hahaha",
+            "ababab",
+            "user__dict",
+            "user_",
+            "_user_dict",
+        ] {
+            assert!(!is_learnable_english(bad), "expected {bad:?} to be rejected");
+            mem.record_commit(&model, bad, bad, "", None, None);
+            mem.record_commit(&model, bad, bad, "", None, None);
+        }
+        assert_eq!(mem.stats().active_english_words, 0);
+        assert!(mem.is_empty());
+
+        // Valid long English words and identifiers pass guardrails.
+        for good in [
+            "antigravity",
+            "NiloToon",
+            "Input_Engine",
+            "README.md",
+            "config.json",
+            "Pyn-IME",
+            "don't",
+            "llama3",
+        ] {
+            assert!(is_learnable_english(good), "expected {good:?} to be learnable");
+        }
+
+        // 1st commit only stages (not active yet).
+        let d1 = mem.record_commit(&model, "antig", "antigravity", "", None, None);
+        assert_eq!(mem.stats().active_english_words, 0);
+        assert_eq!(mem.stats().staged_words, 1);
+        assert!(mem.suggest_english_words("antig", 5).is_empty());
+
+        // Undo demotes & adds strike, raising threshold from 1.5 to 2.5.
+        mem.undo_commit(d1);
+        assert!(mem.suggest_english_words("antig", 5).is_empty());
+        mem.record_commit(&model, "antig", "antigravity", "", None, None);
+        mem.record_commit(&model, "antig", "antigravity", "", None, None);
+        assert!(mem.suggest_english_words("antig", 5).is_empty());
+        mem.record_commit(&model, "antig", "antigravity", "", None, None);
+        assert_eq!(mem.suggest_english_words("antig", 5), vec!["antigravity"]);
+        assert_eq!(mem.suggest_english_words("Antig", 5), vec!["Antigravity"]);
+        assert_eq!(mem.suggest_english_words("ANTIG", 5), vec!["ANTIGRAVITY"]);
+
+        // CamelCase & identifier casing preservation (`NiloToon`, `Input_Engine`, `README.md`).
+        mem.record_commit(&model, "NiloToon", "NiloToon", "", None, None);
+        mem.record_commit(&model, "nilotoon", "nilotoon", "", None, None);
+        assert_eq!(mem.suggest_english_words("nilo", 5), vec!["NiloToon"]);
+        assert_eq!(mem.suggest_english_words("NiloT", 5), vec!["NiloToon"]);
+        // Case-sensitive internal uppercase query `InP` must NOT match `Input_Engine`.
+        mem.record_commit(&model, "Input_Engine", "Input_Engine", "", None, None);
+        mem.record_commit(&model, "Input_Engine", "Input_Engine", "", None, None);
+        assert_eq!(mem.suggest_english_words("input_", 5), vec!["Input_Engine"]);
+        assert_eq!(mem.suggest_english_words("Input_E", 5), vec!["Input_Engine"]);
+        assert!(mem.suggest_english_words("InP", 5).is_empty());
+
+        // Frequency ordering: more frequent `antigravity` beats `antimatter` on `anti`.
+        mem.record_commit(&model, "antimatter", "antimatter", "", None, None);
+        mem.record_commit(&model, "antimatter", "antimatter", "", None, None);
+        assert_eq!(
+            mem.suggest_english_words("anti", 5),
+            vec!["antigravity", "antimatter"]
+        );
+
+        // Persistence roundtrip in `user_dict.tsv`.
+        let tmp = std::env::temp_dir().join("ime_user_dict_english_roundtrip_test.tsv");
+        mem.save(&tmp).unwrap();
+        let reloaded = UserMemory::load(&tmp, &model, LearnConfig::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            reloaded.suggest_english_words("anti", 5),
+            vec!["antigravity", "antimatter"]
+        );
+        assert_eq!(reloaded.suggest_english_words("nilo", 5), vec!["NiloToon"]);
+        assert_eq!(
+            reloaded.suggest_english_words("input_", 5),
+            vec!["Input_Engine"]
+        );
     }
 }

@@ -258,18 +258,79 @@ const ENGLISH_WORDS: &[(&str, u8)] = &[
     ("zip", 240), ("zone", 200), ("zoom", 200), ("zsh", 200),
 ];
 
-/// Returns the exact typed `raw_keys` as candidate #1, optionally followed by frequency-ranked,
-/// case-matched prefix completions from `ENGLISH_WORDS` (up to `max_results`).
-pub fn suggest_english_candidates(raw_keys: &str, max_results: usize) -> Vec<String> {
+/// Guarded admissibility filter for long English words & identifiers (`5..=48` ASCII chars).
+/// Must stay aligned with `ime_core::user_dict::is_learnable_english`.
+pub fn is_learnable_english(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !(5..=48).contains(&bytes.len()) {
+        return false;
+    }
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() || !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut alpha_count = 0usize;
+    let mut digit_count = 0usize;
+    let mut unique_alpha_mask = 0u32;
+    let mut prev_connector = false;
+    for &b in bytes {
+        let is_token = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'\'');
+        if !is_token {
+            return false;
+        }
+        let conn = matches!(b, b'_' | b'-' | b'.' | b'\'');
+        if conn && prev_connector {
+            return false;
+        }
+        prev_connector = conn;
+        if b.is_ascii_alphabetic() {
+            alpha_count += 1;
+            let bit = b.to_ascii_lowercase() - b'a';
+            unique_alpha_mask |= 1u32 << bit;
+        } else if b.is_ascii_digit() {
+            digit_count += 1;
+        }
+    }
+    alpha_count >= 4
+        && digit_count <= 4
+        && alpha_count * 2 >= bytes.len()
+        && unique_alpha_mask.count_ones() >= 3
+}
+
+/// Returns the exact typed `raw_keys` as candidate #1, followed by learned user completions
+/// (if provided) and frequency-ranked static prefix completions from `ENGLISH_WORDS`.
+pub fn suggest_english_candidates_with_learned(
+    raw_keys: &str,
+    learned: &[String],
+    max_results: usize,
+) -> Vec<String> {
     if raw_keys.is_empty() || max_results == 0 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(max_results.min(16));
     out.push(raw_keys.to_owned());
-    if out.len() >= max_results
-        || raw_keys.len() < 2
-        || !raw_keys.bytes().all(|b| b.is_ascii_alphabetic())
-    {
+    if out.len() >= max_results || raw_keys.len() < 2 {
+        return out;
+    }
+
+    let mut seen_lower: Vec<String> = Vec::with_capacity(max_results.min(16));
+    for word in learned {
+        if word.is_empty() || word == raw_keys || out.iter().any(|existing| existing == word) {
+            continue;
+        }
+        seen_lower.push(word.to_ascii_lowercase());
+        out.push(word.clone());
+        if out.len() >= max_results {
+            return out;
+        }
+    }
+
+    if !raw_keys.bytes().all(|b| b.is_ascii_alphabetic()) {
         return out;
     }
     let bytes = raw_keys.as_bytes();
@@ -292,8 +353,11 @@ pub fn suggest_english_candidates(raw_keys: &str, max_results: usize) -> Vec<Str
     }
     matches.sort_by_key(|&(word, freq)| (Reverse(freq), word.len(), word));
     for (word, _) in matches {
+        if seen_lower.iter().any(|w| w == word) {
+            continue;
+        }
         let styled = apply_case_style(word, raw_keys);
-        if styled != raw_keys {
+        if styled != raw_keys && !out.iter().any(|existing| existing == &styled) {
             out.push(styled);
             if out.len() >= max_results {
                 break;
@@ -301,6 +365,12 @@ pub fn suggest_english_candidates(raw_keys: &str, max_results: usize) -> Vec<Str
         }
     }
     out
+}
+
+/// Returns the exact typed `raw_keys` as candidate #1, optionally followed by frequency-ranked,
+/// case-matched prefix completions from `ENGLISH_WORDS` (up to `max_results`).
+pub fn suggest_english_candidates(raw_keys: &str, max_results: usize) -> Vec<String> {
+    suggest_english_candidates_with_learned(raw_keys, &[], max_results)
 }
 
 fn apply_case_style(word: &str, raw_keys: &str) -> String {
@@ -386,5 +456,34 @@ mod tests {
 
         let py = suggest_english_candidates("py", 5);
         assert_eq!(py.get(1).map(String::as_str), Some("python"));
+    }
+
+    #[test]
+    fn suggest_english_candidates_with_learned_prioritizes_user_words_and_dedups() {
+        assert!(is_learnable_english("Antigravity"));
+        assert!(is_learnable_english("Input_Engine"));
+        assert!(!is_learnable_english("rust"));
+        assert!(!is_learnable_english("123456"));
+
+        let learned = vec!["TypeScript".to_owned(), "typescript_lang".to_owned()];
+        let ty = suggest_english_candidates_with_learned("ty", &learned, 8);
+        assert_eq!(ty.first().map(String::as_str), Some("ty"));
+        assert_eq!(ty.get(1).map(String::as_str), Some("TypeScript"));
+        assert_eq!(ty.get(2).map(String::as_str), Some("typescript_lang"));
+        // Deduplicates static "typescript" when "TypeScript" is already learned.
+        assert_eq!(
+            ty.iter()
+                .filter(|w| w.eq_ignore_ascii_case("typescript"))
+                .count(),
+            1
+        );
+
+        // Connector/CamelCase prefix still includes learned identifiers.
+        let inp = suggest_english_candidates_with_learned(
+            "Input_",
+            &["Input_Engine".to_owned()],
+            5,
+        );
+        assert_eq!(inp, vec!["Input_", "Input_Engine"]);
     }
 }

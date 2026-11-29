@@ -377,8 +377,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "NiloToon".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("NiloToon".into()),
+                learn_text: Some("NiloToon".into()),
             }
         );
         assert_eq!(s.mode(), InputMode::Chinese);
@@ -468,8 +468,8 @@ mod tests {
                 s.handle_key(KeyEvent::Digit(digit), none),
                 KeyAction::Commit {
                     text: expected.into(),
-                    learn_keys: None,
-                    learn_text: None,
+                    learn_keys: Some(expected.into()),
+                    learn_text: Some(expected.into()),
                 }
             );
             assert!(!s.is_composing());
@@ -486,8 +486,8 @@ mod tests {
             s.handle_key(KeyEvent::Digit(6), none),
             KeyAction::Commit {
                 text: "unity6".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("unity6".into()),
+                learn_text: Some("unity6".into()),
             }
         );
         assert!(!s.is_composing());
@@ -647,6 +647,7 @@ mod tests {
             theme: ThemeMode::Dark,
             layout: CandidateLayout::Vertical,
             highlight_style: HighlightStyle::Inverted,
+            accent_color: "#7c3aed".into(),
             font_family: "  MiSans  ".into(),
             font_size: 40,
             selected_weight: 490,
@@ -663,6 +664,7 @@ mod tests {
         };
         let norm = raw.normalized();
         assert_eq!(norm.font_family, "MiSans");
+        assert_eq!(norm.accent_color, "#7C3AED");
         assert_eq!(norm.font_size, 22);
         assert_eq!(norm.selected_weight, 500);
         assert_eq!(norm.page_size, 9);
@@ -1097,8 +1099,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "Input_Engine".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("Input_Engine".into()),
+                learn_text: Some("Input_Engine".into()),
             }
         );
 
@@ -1120,8 +1122,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "README.md".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("README.md".into()),
+                learn_text: Some("README.md".into()),
             }
         );
 
@@ -1141,8 +1143,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "Pyn-IME".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("Pyn-IME".into()),
+                learn_text: Some("Pyn-IME".into()),
             }
         );
 
@@ -1176,8 +1178,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "user_dict".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("user_dict".into()),
+                learn_text: Some("user_dict".into()),
             }
         );
 
@@ -1206,8 +1208,8 @@ mod tests {
             s.handle_key(KeyEvent::Space, none),
             KeyAction::Commit {
                 text: "config.json".into(),
-                learn_keys: None,
-                learn_text: None,
+                learn_keys: Some("config.json".into()),
+                learn_text: Some("config.json".into()),
             }
         );
 
@@ -1233,5 +1235,93 @@ mod tests {
                 learn_text: Some("你好".into()),
             }
         );
+    }
+
+    #[test]
+    fn long_english_session_learning_undo_and_suggest_protocol() {
+        let req = IpcRequest::SuggestEnglish {
+            keys: "Antig".into(),
+            limit: 15,
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &req).unwrap();
+        let mut cur = Cursor::new(buf);
+        let decoded: IpcRequest = read_frame(&mut cur).unwrap();
+        assert_eq!(decoded, req);
+
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. `take_english_suggest_needed` triggers only when English keys len >= 2 change, not on navigation/paging.
+        s.handle_key(KeyEvent::UpperChar('A'), shift);
+        assert!(!s.take_english_suggest_needed());
+        s.handle_key(KeyEvent::Char('n'), none);
+        assert!(s.take_english_suggest_needed());
+        assert!(!s.take_english_suggest_needed());
+        s.handle_key(KeyEvent::Down, none);
+        assert!(!s.take_english_suggest_needed());
+        s.handle_key(KeyEvent::PageDown, none);
+        assert!(!s.take_english_suggest_needed());
+
+        // 2. Enter commits full long English with `learn_keys`/`learn_text` and arms immediate Backspace undo.
+        for ch in "tigravity".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        assert!(s.take_english_suggest_needed());
+        assert_eq!(
+            s.handle_key(KeyEvent::Enter, none),
+            KeyAction::Commit {
+                text: "Antigravity".into(),
+                learn_keys: Some("Antigravity".into()),
+                learn_text: Some("Antigravity".into()),
+            }
+        );
+        assert!(!s.should_consume(KeyEvent::Backspace, none));
+        assert!(s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
+        assert!(!s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
+
+        // 3. Empty-candidate lowercase long English + Space learns and arms undo.
+        for ch in "antigravity".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec![]);
+        assert_eq!(
+            s.handle_key(KeyEvent::Space, none),
+            KeyAction::Commit {
+                text: "antigravity".into(),
+                learn_keys: Some("antigravity".into()),
+                learn_text: Some("antigravity".into()),
+            }
+        );
+        assert!(s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
+
+        // 4. Punctuation commit separates `learn_text` from trailing punctuation and does NOT arm Backspace undo.
+        for (ev, m) in [
+            (KeyEvent::UpperChar('T'), shift),
+            (KeyEvent::Char('y'), none),
+            (KeyEvent::Char('p'), none),
+            (KeyEvent::Char('e'), none),
+            (KeyEvent::UpperChar('S'), shift),
+            (KeyEvent::Char('c'), none),
+            (KeyEvent::Char('r'), none),
+            (KeyEvent::Char('i'), none),
+            (KeyEvent::Char('p'), none),
+            (KeyEvent::Char('t'), none),
+        ] {
+            s.handle_key(ev, m);
+        }
+        assert_eq!(
+            s.handle_key(KeyEvent::Char(','), none),
+            KeyAction::Commit {
+                text: "TypeScript,".into(),
+                learn_keys: Some("TypeScript".into()),
+                learn_text: Some("TypeScript".into()),
+            }
+        );
+        assert!(!s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
     }
 }

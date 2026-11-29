@@ -31,6 +31,21 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("key_preview_enabled", true)
         set(value) = sp.edit().putBoolean("key_preview_enabled", value).apply()
 
+    /** Opaque ARGB keyboard accent; 0 keeps the built-in default blue. */
+    var accentColor: Int
+        get() = sp.getInt(KEY_ACCENT_COLOR, 0)
+        set(value) = sp.edit().putInt(KEY_ACCENT_COLOR, value).apply()
+
+    fun registerListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.registerOnSharedPreferenceChangeListener(listener)
+
+    fun unregisterListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.unregisterOnSharedPreferenceChangeListener(listener)
+
+    companion object {
+        const val KEY_ACCENT_COLOR = "accent_color"
+    }
+
     fun syncToEngine() {
         if (NativeEngine.isReady()) {
             NativeEngine.setSettings(

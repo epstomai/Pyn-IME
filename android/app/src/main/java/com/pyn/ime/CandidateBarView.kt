@@ -132,7 +132,7 @@ class CandidateStripView(context: Context) : View(context) {
             }
 
             val p = if (i == 0) firstTextPaint else textPaint
-            p.color = if (i == 0) palette.accentBg else palette.keyText
+            p.color = if (i == 0) palette.accentOnBar else palette.keyText
             val fm = p.fontMetrics
             val baseline = cy - (fm.ascent + fm.descent) / 2f
             canvas.drawText(items[i], (l + r) / 2f, baseline, p)
@@ -450,7 +450,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
                     ellipsize = TextUtils.TruncateAt.END
                     if (idx < limit) {
                         text = currentCandidates[idx]
-                        setTextColor(if (idx == 0) palette.accentBg else palette.keyText)
+                        setTextColor(if (idx == 0) palette.accentOnBar else palette.keyText)
                         background = GradientDrawable().apply {
                             setColor(palette.keyBg)
                             cornerRadius = dp(6).toFloat()

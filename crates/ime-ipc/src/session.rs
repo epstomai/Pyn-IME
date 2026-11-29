@@ -1,7 +1,7 @@
 //! Pure-Rust IME composing and key-dispatch state machine shared by the TSF shell and tests.
 
 use crate::config::ImeConfig;
-use crate::english::suggest_english_candidates;
+use crate::english::{is_learnable_english, suggest_english_candidates};
 use crate::protocol::{WireCandidate, WireCandidateKind};
 
 const MAX_KEYS_LEN: usize = 64;
@@ -82,6 +82,7 @@ pub struct SessionController {
     selected_before_tab: Option<usize>,
     selected: usize,
     just_committed_chinese: bool,
+    english_suggest_dirty: bool,
     last_fallback_tail: Option<char>,
     shift_pending_tap: bool,
     shift_combo_used: bool,
@@ -116,6 +117,7 @@ impl SessionController {
             selected_before_tab: None,
             selected: 0,
             just_committed_chinese: false,
+            english_suggest_dirty: false,
             last_fallback_tail: None,
             shift_pending_tap: false,
             shift_combo_used: false,
@@ -277,6 +279,12 @@ impl SessionController {
 
     pub fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    pub fn take_english_suggest_needed(&mut self) -> bool {
+        let needed = self.english_suggest_dirty;
+        self.english_suggest_dirty = false;
+        needed
     }
 
     pub fn shift_pending_tap(&self) -> bool {
@@ -628,21 +636,35 @@ impl SessionController {
                         }
                     }
                 }
-                let mut text = self.take_composing_reset(false);
+                let had_locked = !self.locked_segments.is_empty();
+                let raw = self.take_composing_reset(false);
+                let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
+                    (Some(raw.clone()), Some(raw.clone()))
+                } else {
+                    (None, None)
+                };
+                let mut text = raw;
                 text.push(ch);
                 KeyAction::Commit {
                     text,
-                    learn_keys: None,
-                    learn_text: None,
+                    learn_keys,
+                    learn_text,
                 }
             }
             KeyEvent::RawChar(ch) => {
-                let mut text = self.take_composing_reset(false);
+                let had_locked = !self.locked_segments.is_empty();
+                let raw = self.take_composing_reset(false);
+                let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
+                    (Some(raw.clone()), Some(raw.clone()))
+                } else {
+                    (None, None)
+                };
+                let mut text = raw;
                 text.push(ch);
                 KeyAction::Commit {
                     text,
-                    learn_keys: None,
-                    learn_text: None,
+                    learn_keys,
+                    learn_text,
                 }
             }
             KeyEvent::Digit(0) => {
@@ -720,22 +742,36 @@ impl SessionController {
                 KeyAction::CancelComposition
             }
             KeyEvent::Enter => {
+                let had_locked = !self.locked_segments.is_empty();
                 let raw = self.take_composing_reset(false);
+                let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
+                    self.just_committed_chinese = true;
+                    (Some(raw.clone()), Some(raw.clone()))
+                } else {
+                    (None, None)
+                };
                 KeyAction::Commit {
                     text: raw,
-                    learn_keys: None,
-                    learn_text: None,
+                    learn_keys,
+                    learn_text,
                 }
             }
             KeyEvent::Space => {
                 if let Some(choice) = self.active_choice_at(self.selected) {
                     self.apply_choice(choice)
                 } else {
+                    let had_locked = !self.locked_segments.is_empty();
                     let raw = self.take_composing_reset(false);
+                    let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
+                        self.just_committed_chinese = true;
+                        (Some(raw.clone()), Some(raw.clone()))
+                    } else {
+                        (None, None)
+                    };
                     KeyAction::Commit {
                         text: raw,
-                        learn_keys: None,
-                        learn_text: None,
+                        learn_keys,
+                        learn_text,
                     }
                 }
             }
@@ -755,12 +791,19 @@ impl SessionController {
                     }
                 }
                 if ascii_only {
+                    let had_locked = !self.locked_segments.is_empty();
                     let mut text = self.take_composing_reset(false);
                     text.push((b'0' + d) as char);
+                    let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&text) {
+                        self.just_committed_chinese = true;
+                        (Some(text.clone()), Some(text.clone()))
+                    } else {
+                        (None, None)
+                    };
                     KeyAction::Commit {
                         text,
-                        learn_keys: None,
-                        learn_text: None,
+                        learn_keys,
+                        learn_text,
                     }
                 } else {
                     KeyAction::ConsumedNoChange
@@ -864,11 +907,17 @@ impl SessionController {
                         .get(self.selected)
                         .cloned()
                         .unwrap_or_else(|| self.keys.clone());
+                    let raw_keys = self.keys.clone();
                     let _ = self.take_composing_reset(false);
+                    let (learn_keys, learn_text) = if is_learnable_english(&picked) {
+                        (Some(raw_keys), Some(picked.clone()))
+                    } else {
+                        (None, None)
+                    };
                     return KeyAction::Commit {
                         text: format!("{picked}{ch}"),
-                        learn_keys: None,
-                        learn_text: None,
+                        learn_keys,
+                        learn_text,
                     };
                 }
                 if self.underscore_halfwidth
@@ -923,7 +972,11 @@ impl SessionController {
                         let full_text = format!("{locked_prefix}{cand}");
                         let full_keys = format!("{locked_raw}{rem_keys}");
                         let (learn_keys, learn_text) = if cand.is_ascii() {
-                            (None, None)
+                            if locked_prefix.is_empty() && is_learnable_english(&cand) {
+                                (Some(rem_keys), Some(cand))
+                            } else {
+                                (None, None)
+                            }
                         } else {
                             (Some(full_keys), Some(full_text.clone()))
                         };
@@ -933,11 +986,19 @@ impl SessionController {
                             learn_text,
                         }
                     }
-                    None => KeyAction::Commit {
-                        text: format!("{locked_prefix}{rem_keys}{punct_owned}"),
-                        learn_keys: None,
-                        learn_text: None,
-                    },
+                    None => {
+                        let (learn_keys, learn_text) =
+                            if locked_prefix.is_empty() && is_learnable_english(&rem_keys) {
+                                (Some(rem_keys.clone()), Some(rem_keys.clone()))
+                            } else {
+                                (None, None)
+                            };
+                        KeyAction::Commit {
+                            text: format!("{locked_prefix}{rem_keys}{punct_owned}"),
+                            learn_keys,
+                            learn_text,
+                        }
+                    }
                 }
             }
             _ => KeyAction::PassThrough,
@@ -1038,6 +1099,7 @@ impl SessionController {
         self.segmented_preedit.clear();
         self.first_char_offset = None;
         self.first_syllable_len = 0;
+        self.english_suggest_dirty = false;
         self.exit_single_char_mode();
         self.selected = 0;
     }
@@ -1089,11 +1151,17 @@ impl SessionController {
         let rem_keys = self.keys.clone();
         let is_ascii_choice = choice.text.is_ascii();
         let full_text = format!("{}{}", locked_prefix, choice.text);
-        let is_chinese_pick = !full_text.is_ascii();
-        let _ = self.take_composing_reset(is_chinese_pick);
+        let learnable_english =
+            is_ascii_choice && locked_prefix.is_empty() && is_learnable_english(&choice.text);
+        let allow_undo = !full_text.is_ascii() || learnable_english;
+        let _ = self.take_composing_reset(allow_undo);
         let full_raw = format!("{locked_raw}{rem_keys}");
         let (learn_keys, learn_text) = if is_ascii_choice {
-            (None, None)
+            if learnable_english {
+                (Some(rem_keys), Some(choice.text))
+            } else {
+                (None, None)
+            }
         } else {
             (Some(full_raw), Some(full_text.clone()))
         };
@@ -1142,6 +1210,7 @@ impl SessionController {
     fn refresh_english_candidates(&mut self) {
         let cands = suggest_english_candidates(&self.keys, 15);
         self.set_candidates(cands);
+        self.english_suggest_dirty = self.keys.len() >= 2;
         self.selected = 0;
     }
 

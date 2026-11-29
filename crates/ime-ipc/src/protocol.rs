@@ -19,6 +19,10 @@ pub enum IpcRequest {
         keys: String,
         limit: usize,
     },
+    SuggestEnglish {
+        keys: String,
+        limit: usize,
+    },
     Commit {
         session_id: u64,
         context: String,
@@ -90,6 +94,8 @@ pub enum IpcResponse {
         total_steps: u64,
         active_vocab_words: usize,
         active_oov_words: usize,
+        #[serde(default)]
+        active_english_words: usize,
         staged_words: usize,
         active_bigrams: usize,
         uptime_secs: u64,

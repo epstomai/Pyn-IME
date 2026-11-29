@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ptr::null_mut;
 use std::sync::{Once, OnceLock};
 
-use ime_ipc::config::{CandidateLayout, HighlightStyle, ImeConfig, ThemeMode};
+use ime_ipc::config::{accent_highlight, CandidateLayout, HighlightStyle, ImeConfig, ThemeMode};
 use ime_ipc::pipe::to_wide_null;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -112,6 +112,18 @@ impl Rgb {
     }
 }
 
+impl From<(u8, u8, u8)> for Rgb {
+    fn from(c: (u8, u8, u8)) -> Self {
+        Rgb(c.0, c.1, c.2)
+    }
+}
+
+impl From<Rgb> for (u8, u8, u8) {
+    fn from(c: Rgb) -> Self {
+        (c.0, c.1, c.2)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GeistPalette {
     bg: Rgb,
@@ -144,8 +156,34 @@ fn resolve_is_light(theme: ThemeMode) -> bool {
     }
 }
 
-fn palette_for(theme: ThemeMode, highlight: HighlightStyle) -> GeistPalette {
-    let is_light = resolve_is_light(theme);
+fn palette_for(cfg: &ImeConfig) -> GeistPalette {
+    let is_light = resolve_is_light(cfg.theme);
+    let mut pal = base_palette(is_light, cfg.highlight_style);
+    if let Some(accent) = cfg.accent_rgb() {
+        let hl = accent_highlight(
+            accent,
+            pal.bg.into(),
+            pal.border.into(),
+            is_light,
+            cfg.highlight_style,
+        );
+        pal.border = hl.border.into();
+        pal.badge_zh_bg = hl.badge_bg.into();
+        pal.badge_zh_border = hl.badge_border.into();
+        pal.badge_zh_fg = hl.badge_fg.into();
+        pal.badge_en_bg = hl.solid_bg.into();
+        pal.badge_en_border = hl.solid_bg.into();
+        pal.badge_en_fg = hl.solid_fg.into();
+        pal.sel_bg = hl.sel_bg.into();
+        pal.sel_border = hl.sel_border.map(Rgb::from);
+        pal.sel_fg = hl.sel_fg.into();
+        pal.sel_index = hl.sel_index.into();
+        pal.caret = hl.caret.into();
+    }
+    pal
+}
+
+fn base_palette(is_light: bool, highlight: HighlightStyle) -> GeistPalette {
     match (is_light, highlight) {
         (true, HighlightStyle::Subtle) => GeistPalette {
             bg: Rgb(0xFF, 0xFF, 0xFF),
@@ -394,7 +432,7 @@ impl CandidateWindow {
         };
 
         let mut state = Box::new(PanelRenderState::default());
-        let pal = palette_for(state.config.theme, state.config.highlight_style);
+        let pal = palette_for(&state.config);
         let border_colorref = pal.border.to_colorref().0;
         let dwm_border_ok = unsafe {
             let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -431,7 +469,7 @@ impl CandidateWindow {
     }
 
     fn sync_dwm_border(&mut self) {
-        let pal = palette_for(self.state.config.theme, self.state.config.highlight_style);
+        let pal = palette_for(&self.state.config);
         let border_colorref = pal.border.to_colorref().0;
         if self.last_dwm_border == Some(border_colorref) {
             return;
@@ -1126,7 +1164,7 @@ unsafe fn paint_candidate_panel(hwnd: HWND, hdc: HDC, panel: &PanelRenderState) 
 
     let dpi = GetDpiForWindow(hwnd);
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-    let pal = palette_for(panel.config.theme, panel.config.highlight_style);
+    let pal = palette_for(&panel.config);
 
     let mem_dc = CreateCompatibleDC(Some(hdc));
     let bmi = BITMAPINFO {

@@ -338,6 +338,33 @@ fn handle_request(ctx: &ServerCtx, req: IpcRequest) -> IpcResponse {
                 first_syllable_len: outcome.first_syllable_len,
             }
         }
+        IpcRequest::SuggestEnglish { keys, limit } => {
+            let started = Instant::now();
+            let st = match ctx.state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::Error {
+                        message: "server state mutex poisoned".into(),
+                    }
+                }
+            };
+            let learned = st.user.suggest_english_words(&keys, limit);
+            let candidates = ime_ipc::english::suggest_english_candidates_with_learned(
+                &keys,
+                &learned,
+                limit,
+            );
+            let latency_ms = started.elapsed().as_secs_f32() * 1000.0;
+            IpcResponse::Candidates {
+                candidates,
+                latency_ms,
+                config_revision: st.config_revision,
+                items: Vec::new(),
+                segmented_preedit: None,
+                first_char_offset: None,
+                first_syllable_len: 0,
+            }
+        }
         IpcRequest::Commit {
             session_id,
             context,
@@ -352,29 +379,36 @@ fn handle_request(ctx: &ServerCtx, req: IpcRequest) -> IpcResponse {
                     }
                 }
             };
-            let (base_top1, cur_top1) = {
+            let (base_top1, cur_top1) = if text.is_ascii() {
                 let sess = st.touch_session(session_id);
-                if sess.last_keys == keys && !keys.is_empty() {
-                    (sess.last_base_top1.take(), sess.last_current_top1.take())
-                } else {
-                    (None, None)
-                }
-            };
-            let (base_top1, cur_top1) = if base_top1.is_none() && !keys.is_empty() {
-                let mut dcfg = ctx.decoder_cfg;
-                dcfg.cs_ai_boost = st.config.cs_ai_boost;
-                let outcome = decode_with_user(
-                    &ctx.model,
-                    ctx.reranker.as_deref(),
-                    Some(&st.user),
-                    &keys,
-                    &context,
-                    10,
-                    &dcfg,
-                );
-                (outcome.base_top1, outcome.candidates.first().cloned())
+                sess.last_base_top1 = None;
+                sess.last_current_top1 = None;
+                (None, None)
             } else {
-                (base_top1, cur_top1)
+                let (base_top1, cur_top1) = {
+                    let sess = st.touch_session(session_id);
+                    if sess.last_keys == keys && !keys.is_empty() {
+                        (sess.last_base_top1.take(), sess.last_current_top1.take())
+                    } else {
+                        (None, None)
+                    }
+                };
+                if base_top1.is_none() && !keys.is_empty() {
+                    let mut dcfg = ctx.decoder_cfg;
+                    dcfg.cs_ai_boost = st.config.cs_ai_boost;
+                    let outcome = decode_with_user(
+                        &ctx.model,
+                        ctx.reranker.as_deref(),
+                        Some(&st.user),
+                        &keys,
+                        &context,
+                        10,
+                        &dcfg,
+                    );
+                    (outcome.base_top1, outcome.candidates.first().cloned())
+                } else {
+                    (base_top1, cur_top1)
+                }
             };
 
             let delta = st.user.record_commit(
@@ -485,6 +519,7 @@ fn handle_request(ctx: &ServerCtx, req: IpcRequest) -> IpcResponse {
                 total_steps: u.total_steps,
                 active_vocab_words: u.active_vocab_words,
                 active_oov_words: u.active_oov_words,
+                active_english_words: u.active_english_words,
                 staged_words: u.staged_words,
                 active_bigrams: u.active_bigrams,
                 uptime_secs: st.started_at.elapsed().as_secs(),

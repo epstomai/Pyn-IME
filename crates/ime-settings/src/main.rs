@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::null_mut;
 
-use ime_ipc::config::{CandidateLayout, HighlightStyle, ImeConfig, ThemeMode};
+use ime_ipc::config::{
+    accent_highlight, format_hex_color, parse_hex_color, CandidateLayout, HighlightStyle, ImeConfig, ThemeMode,
+    ACCENT_PRESETS,
+};
 use ime_ipc::pipe::{to_wide_null, NamedPipeClient};
 use ime_ipc::protocol::{IpcRequest, IpcResponse, DEFAULT_PIPE_NAME};
 use windows::Win32::Foundation::{
@@ -57,7 +60,7 @@ const CLASS_NAME: &str = "PynSettingsWnd";
 const WINDOW_TITLE: &str = "Pyn 设置";
 const MUTEX_NAME: &str = r"Local\PynSettingsMutex_v1";
 const LOGICAL_W: i32 = 580;
-const LOGICAL_H: i32 = 856;
+const LOGICAL_H: i32 = 892;
 
 const CURATED_CJK_FONTS: &[&str] = &[
     "MiSans",
@@ -84,6 +87,18 @@ impl Rgb {
     #[inline]
     const fn to_bgra(self) -> u32 {
         0xFF00_0000 | ((self.0 as u32) << 16) | ((self.1 as u32) << 8) | (self.2 as u32)
+    }
+}
+
+impl From<(u8, u8, u8)> for Rgb {
+    fn from(c: (u8, u8, u8)) -> Self {
+        Rgb(c.0, c.1, c.2)
+    }
+}
+
+impl From<Rgb> for (u8, u8, u8) {
+    fn from(c: Rgb) -> Self {
+        (c.0, c.1, c.2)
     }
 }
 
@@ -119,7 +134,24 @@ struct SettingsPalette {
     status_warn: Rgb,
 }
 
-fn settings_palette(theme: ThemeMode) -> SettingsPalette {
+/// Settings-window chrome; a custom accent recolors toggles, the primary button and the
+/// active segment label so the whole window follows the chosen theme color.
+fn settings_palette(cfg: &ImeConfig) -> SettingsPalette {
+    let mut pal = base_settings_palette(cfg.theme);
+    if let Some(accent) = cfg.accent_rgb() {
+        let on_accent = ime_ipc::config::readable_on(accent);
+        pal.primary_bg = accent.into();
+        pal.primary_hover_bg = ime_ipc::config::mix_rgb(accent, (0, 0, 0), 0.12).into();
+        pal.primary_fg = on_accent.into();
+        pal.toggle_on_bg = accent.into();
+        pal.toggle_on_knob = Rgb(0xFF, 0xFF, 0xFF);
+        pal.seg_active_fg =
+            ime_ipc::config::ensure_contrast(accent, pal.seg_active_bg.into(), 4.5).into();
+    }
+    pal
+}
+
+fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
     if resolve_is_light(theme) {
         SettingsPalette {
             window_bg: Rgb(0xFA, 0xFA, 0xFA),
@@ -204,8 +236,31 @@ struct CandPalette {
     badge_fg: Rgb,
 }
 
-fn candidate_preview_palette(theme: ThemeMode, highlight: HighlightStyle) -> CandPalette {
-    let is_light = resolve_is_light(theme);
+fn candidate_preview_palette(cfg: &ImeConfig) -> CandPalette {
+    let is_light = resolve_is_light(cfg.theme);
+    let mut pal = base_candidate_preview_palette(is_light, cfg.highlight_style);
+    if let Some(accent) = cfg.accent_rgb() {
+        let hl = accent_highlight(
+            accent,
+            pal.bg.into(),
+            pal.border.into(),
+            is_light,
+            cfg.highlight_style,
+        );
+        pal.border = hl.border.into();
+        pal.badge_bg = hl.badge_bg.into();
+        pal.badge_border = hl.badge_border.into();
+        pal.badge_fg = hl.badge_fg.into();
+        pal.sel_bg = hl.sel_bg.into();
+        pal.sel_border = hl.sel_border.map(Rgb::from);
+        pal.sel_fg = hl.sel_fg.into();
+        pal.sel_index = hl.sel_index.into();
+        pal.caret = hl.caret.into();
+    }
+    pal
+}
+
+fn base_candidate_preview_palette(is_light: bool, highlight: HighlightStyle) -> CandPalette {
     match (is_light, highlight) {
         (true, HighlightStyle::Subtle) => CandPalette {
             bg: Rgb(0xFF, 0xFF, 0xFF),
@@ -410,6 +465,13 @@ enum ControlAction {
     SetTheme(ThemeMode),
     SetLayout(CandidateLayout),
     SetHighlight(HighlightStyle),
+    /// 0 = monochrome default, `n` = `ACCENT_PRESETS[n - 1]`.
+    SetAccent(usize),
+    PickCustomAccent,
+    ColorPickerSatVal,
+    ColorPickerHue,
+    ColorPickerDone,
+    ColorPickerCancel,
     PickFont,
     SetFontCjkOnly(bool),
     ClearFontSearch,
@@ -459,6 +521,25 @@ struct AppState {
     font_visible_rows: usize,
     font_total_items: usize,
     dragging_scrollbar: bool,
+    color_picker_open: bool,
+    picker_hsv: (f32, f32, f32),
+    picker_original: String,
+    picker_drag: Option<PickerDrag>,
+    picker_rect: RECT,
+    picker_sv_rect: RECT,
+    picker_hue_rect: RECT,
+    picker_hex: String,
+    picker_hex_typing: bool,
+    /// Live accent change not yet persisted / pushed to the engine.
+    picker_dirty: bool,
+    /// Any accent change happened since the picker opened (cancel must restore it).
+    picker_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerDrag {
+    SatVal,
+    Hue,
 }
 
 impl AppState {
@@ -488,6 +569,17 @@ impl AppState {
             font_visible_rows: 10,
             font_total_items: 0,
             dragging_scrollbar: false,
+            color_picker_open: false,
+            picker_hsv: (0.0, 0.0, 1.0),
+            picker_original: String::new(),
+            picker_drag: None,
+            picker_rect: RECT::default(),
+            picker_sv_rect: RECT::default(),
+            picker_hue_rect: RECT::default(),
+            picker_hex: String::new(),
+            picker_hex_typing: false,
+            picker_dirty: false,
+            picker_changed: false,
         }
     }
 
@@ -555,6 +647,108 @@ impl AppState {
                 }
             })
             .unwrap_or(0);
+    }
+
+    fn open_color_picker(&mut self) {
+        self.font_picker_open = false;
+        self.dragging_scrollbar = false;
+        self.color_picker_open = true;
+        self.picker_original = self.config.accent_color.clone();
+        let start = self
+            .config
+            .accent_rgb()
+            .or_else(|| parse_hex_color(ACCENT_PRESETS[0].1))
+            .unwrap_or((0x25, 0x63, 0xEB));
+        self.picker_hsv = rgb_to_hsv(start);
+        self.picker_drag = None;
+        self.picker_hex.clear();
+        self.picker_hex_typing = false;
+        self.picker_dirty = false;
+        self.picker_changed = false;
+        self.hovered = None;
+    }
+
+    fn picker_color(&self) -> (u8, u8, u8) {
+        let (h, s, v) = self.picker_hsv;
+        hsv_to_rgb(h, s, v)
+    }
+
+    /// Updates the in-memory accent so the preview stage repaints live; persisting waits for
+    /// mouse-up / confirm to avoid rewriting config.json on every mouse move.
+    fn picker_apply_live(&mut self) {
+        let hex = format_hex_color(self.picker_color());
+        if self.config.accent_color != hex {
+            self.config.accent_color = hex;
+            self.picker_dirty = true;
+            self.picker_changed = true;
+        }
+    }
+
+    fn picker_drag_to(&mut self, x: i32, y: i32) {
+        match self.picker_drag {
+            Some(PickerDrag::SatVal) => {
+                let r = self.picker_sv_rect;
+                let fw = (r.right - r.left).max(1) as f32;
+                let fh = (r.bottom - r.top).max(1) as f32;
+                self.picker_hsv.1 = ((x - r.left) as f32 / fw).clamp(0.0, 1.0);
+                self.picker_hsv.2 = 1.0 - ((y - r.top) as f32 / fh).clamp(0.0, 1.0);
+            }
+            Some(PickerDrag::Hue) => {
+                let r = self.picker_hue_rect;
+                let fw = (r.right - r.left).max(1) as f32;
+                self.picker_hsv.0 = ((x - r.left) as f32 / fw).clamp(0.0, 1.0) * 360.0;
+            }
+            None => return,
+        }
+        self.picker_hex_typing = false;
+        self.picker_apply_live();
+    }
+
+    fn picker_flush(&mut self) {
+        if self.picker_dirty {
+            self.picker_dirty = false;
+            self.persist_and_push();
+        }
+    }
+
+    fn close_color_picker(&mut self, commit: bool) {
+        if commit {
+            self.picker_flush();
+        } else {
+            self.config.accent_color = self.picker_original.clone();
+            if self.picker_changed {
+                self.picker_dirty = false;
+                self.persist_and_push();
+            }
+        }
+        self.color_picker_open = false;
+        self.picker_drag = None;
+        self.picker_hex_typing = false;
+        self.hovered = None;
+    }
+
+    fn picker_type_hex(&mut self, ch: char) {
+        if !self.picker_hex_typing {
+            self.picker_hex_typing = true;
+            self.picker_hex = if ch == '\u{8}' {
+                format_hex_color(self.picker_color())[1..].to_owned()
+            } else {
+                String::new()
+            };
+        }
+        if ch == '\u{8}' {
+            self.picker_hex.pop();
+        } else if ch.is_ascii_hexdigit() && self.picker_hex.len() < 6 {
+            self.picker_hex.push(ch.to_ascii_uppercase());
+        } else {
+            return;
+        }
+        if self.picker_hex.len() == 6 {
+            if let Some(c) = parse_hex_color(&self.picker_hex) {
+                self.picker_hsv = rgb_to_hsv(c);
+                self.picker_apply_live();
+            }
+        }
     }
 
     fn persist_and_push(&mut self) {
@@ -868,7 +1062,7 @@ unsafe fn render_settings_surface(
     state: &mut AppState,
 ) {
     let px = |v: i32| ((v as f32) * scale).round() as i32;
-    let pal = settings_palette(state.config.theme);
+    let pal = settings_palette(&state.config);
     let ui_face = state.fonts.auto_detected.as_str();
 
     pixels.fill(pal.window_bg.to_bgra());
@@ -970,7 +1164,7 @@ unsafe fn render_settings_surface(
     );
 
     // ---------------------------------------------------------
-    // Card 2: 外观与字体 (title 182..200, card 204..456)
+    // Card 2: 外观与字体 (title 182..200, card 204..492)
     // ---------------------------------------------------------
     y = px(182);
     labels.push(PendingLabel {
@@ -992,6 +1186,7 @@ unsafe fn render_settings_surface(
         "界面主题",
         "候选布局",
         "首选高亮样式",
+        "主题色",
         "候选窗字体",
         "候选字号",
         "首选词字重",
@@ -1102,7 +1297,11 @@ unsafe fn render_settings_surface(
             },
             &[
                 ("极简边框", state.config.highlight_style == HighlightStyle::Subtle, ControlAction::SetHighlight(HighlightStyle::Subtle)),
-                ("黑白反色", state.config.highlight_style == HighlightStyle::Inverted, ControlAction::SetHighlight(HighlightStyle::Inverted)),
+                (
+                    if state.config.accent_rgb().is_some() { "实色填充" } else { "黑白反色" },
+                    state.config.highlight_style == HighlightStyle::Inverted,
+                    ControlAction::SetHighlight(HighlightStyle::Inverted),
+                ),
             ],
             state.hovered,
             &mut state.hit_regions,
@@ -1110,10 +1309,120 @@ unsafe fn render_settings_surface(
         );
     }
 
-    // Row 3: 候选窗字体
-    let font_btn_rc;
+    // Row 3: 主题色（默认黑白 + 预设色板 + HSV 取色器）
+    let accent_btn_rc;
     {
         let ry = y + 3 * row_h;
+        let cy = (ry + row_h / 2) as f32;
+        let current = state.config.accent_rgb();
+        let preset_idx = current.and_then(|c| {
+            ACCENT_PRESETS
+                .iter()
+                .position(|&(_, hex)| parse_hex_color(hex) == Some(c))
+        });
+        let is_custom = current.is_some() && preset_idx.is_none();
+
+        let custom_rc = RECT {
+            left: card_x1 - row_pad_x - px(66),
+            top: ry + px(6),
+            right: card_x1 - row_pad_x,
+            bottom: ry + row_h - px(6),
+        };
+        accent_btn_rc = custom_rc;
+        let hov_custom = state.hovered == Some(ControlAction::PickCustomAccent);
+        draw_aa_rounded_rect(
+            pixels,
+            w,
+            h,
+            custom_rc.left,
+            custom_rc.top,
+            custom_rc.right,
+            custom_rc.bottom,
+            r_ctrl,
+            if hov_custom { pal.btn_hover_bg } else { pal.btn_bg },
+            Some(if is_custom || state.color_picker_open { pal.text_primary } else { pal.btn_border }),
+        );
+        let mut custom_label_rc = custom_rc;
+        if let (true, Some(c)) = (is_custom, current) {
+            draw_aa_circle(
+                pixels,
+                w,
+                h,
+                (custom_rc.left + px(13)) as f32,
+                cy,
+                4.5 * scale,
+                Rgb::from(c),
+            );
+            custom_label_rc.left += px(20);
+            custom_label_rc.right -= px(4);
+        }
+        labels.push(PendingLabel {
+            text: "自定义".to_owned(),
+            rc: custom_label_rc,
+            color: pal.btn_fg,
+            font: fonts.small,
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        state.hit_regions.push(HitRegion {
+            rect: custom_rc,
+            action: ControlAction::PickCustomAccent,
+        });
+
+        let slot = px(24);
+        let swatch_r = 7.5 * scale;
+        let count = ACCENT_PRESETS.len() + 1;
+        let start_x = custom_rc.left - px(8) - slot * (count as i32);
+        for i in 0..count {
+            let cx_i = start_x + slot * (i as i32) + slot / 2;
+            let cx = cx_i as f32;
+            let (color, selected) = if i == 0 {
+                (pal.text_primary, current.is_none())
+            } else {
+                let c = parse_hex_color(ACCENT_PRESETS[i - 1].1).unwrap_or((0, 0, 0));
+                (Rgb::from(c), preset_idx == Some(i - 1))
+            };
+            let action = ControlAction::SetAccent(i);
+            let hovered = state.hovered == Some(action);
+            if selected || hovered {
+                let ring = if selected { pal.text_primary } else { pal.text_muted };
+                draw_aa_circle(pixels, w, h, cx, cy, swatch_r + 3.5 * scale, ring);
+                draw_aa_circle(pixels, w, h, cx, cy, swatch_r + 2.0 * scale, pal.card_bg);
+            }
+            draw_aa_circle(pixels, w, h, cx, cy, swatch_r, color);
+            state.hit_regions.push(HitRegion {
+                rect: RECT {
+                    left: cx_i - slot / 2,
+                    top: ry + px(4),
+                    right: cx_i + slot / 2,
+                    bottom: ry + row_h - px(4),
+                },
+                action,
+            });
+        }
+
+        let note = match (current, preset_idx) {
+            (None, _) => "默认黑白".to_owned(),
+            (Some(_), Some(idx)) => format!("{} · {}", ACCENT_PRESETS[idx].0, ACCENT_PRESETS[idx].1),
+            (Some(_), None) => state.config.accent_color.clone(),
+        };
+        labels.push(PendingLabel {
+            text: note,
+            rc: RECT {
+                left: card_x0 + px(66),
+                top: ry,
+                right: start_x - px(4),
+                bottom: ry + row_h,
+            },
+            color: pal.text_muted,
+            font: fonts.small,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        });
+    }
+
+    // Row 4: 候选窗字体
+    let font_btn_rc;
+    {
+        let ry = y + 4 * row_h;
         let btn_rc = RECT {
             left: card_x1 - row_pad_x - px(236),
             top: ry + px(5),
@@ -1169,9 +1478,9 @@ unsafe fn render_settings_surface(
         });
     }
 
-    // Row 4: 候选字号
+    // Row 5: 候选字号
     {
-        let ry = y + 4 * row_h;
+        let ry = y + 5 * row_h;
         draw_stepper(
             pixels,
             w,
@@ -1194,9 +1503,9 @@ unsafe fn render_settings_surface(
         );
     }
 
-    // Row 5: 首选词字重
+    // Row 6: 首选词字重
     {
-        let ry = y + 5 * row_h;
+        let ry = y + 6 * row_h;
         draw_segmented_control(
             pixels,
             w,
@@ -1222,9 +1531,9 @@ unsafe fn render_settings_surface(
         );
     }
 
-    // Row 6: 每页候选数
+    // Row 7: 每页候选数
     {
-        let ry = y + 6 * row_h;
+        let ry = y + 7 * row_h;
         draw_stepper(
             pixels,
             w,
@@ -1248,9 +1557,9 @@ unsafe fn render_settings_surface(
     }
 
     // ---------------------------------------------------------
-    // Card 3: 输入与行为 (title 468..486, card 490..682)
+    // Card 3: 输入与行为 (title 504..522, card 526..828)
     // ---------------------------------------------------------
-    y = px(468);
+    y = px(504);
     labels.push(PendingLabel {
         text: "输入与行为".to_owned(),
         rc: RECT {
@@ -1263,7 +1572,7 @@ unsafe fn render_settings_surface(
         font: fonts.section,
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     });
-    y = px(490);
+    y = px(526);
 
     let toggle_rows = [
         ("默认中文标点（Ctrl + . 切换）", state.config.default_chinese_punct, ControlAction::ToggleDefaultPunct),
@@ -1407,7 +1716,7 @@ unsafe fn render_settings_surface(
     }
 
     // ---------------------------------------------------------
-    // Footer Status + Buttons (y = 696..728)
+    // Footer Status + Buttons (y = 842..874)
     // ---------------------------------------------------------
     let footer_y = y + card3_h + px(14);
     let btn_h = px(32);
@@ -1524,8 +1833,342 @@ unsafe fn render_settings_surface(
         );
     }
 
+    if state.color_picker_open {
+        let _ = GdiFlush();
+        draw_color_picker_popover(mem_dc, pixels, w, h, scale, &pal, &fonts, accent_btn_rc, state, &px);
+    }
+
     SelectObject(mem_dc, old_font);
     fonts.destroy();
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h6 = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let (r, g, b) = match h6 as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (to(r), to(g), to(b))
+}
+
+fn rgb_to_hsv(c: (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max <= f32::EPSILON { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// Anti-aliased rounded-rect fill whose color varies per pixel; `color_at(u, v)` gets 0..1 coords.
+fn fill_gradient_rounded_rect(
+    pixels: &mut [u32],
+    buf_w: i32,
+    buf_h: i32,
+    rc: RECT,
+    radius: f32,
+    color_at: impl Fn(f32, f32) -> (u8, u8, u8),
+) {
+    let (x0, y0, x1, y1) = (rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
+    let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+    let (hx, hy) = ((x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r);
+    let (fw, fh) = ((x1 - x0 - 1.0).max(1.0), (y1 - y0 - 1.0).max(1.0));
+    for py in rc.top.max(0)..rc.bottom.min(buf_h) {
+        let fy = py as f32 + 0.5;
+        let row = (py * buf_w) as usize;
+        for px in rc.left.max(0)..rc.right.min(buf_w) {
+            let fx = px as f32 + 0.5;
+            let qx = (fx - cx).abs() - hx;
+            let qy = (fy - cy).abs() - hy;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let dist = outside + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                let (cr, cg, cb) = color_at((fx - 0.5 - x0) / fw, (fy - 0.5 - y0) / fh);
+                let idx = row + px as usize;
+                pixels[idx] = blend_over(pixels[idx], cr as f32, cg as f32, cb as f32, cov);
+            }
+        }
+    }
+}
+
+fn draw_picker_thumb(pixels: &mut [u32], w: i32, h: i32, cx: f32, cy: f32, scale: f32, fill: Rgb) {
+    draw_aa_circle(pixels, w, h, cx, cy, 8.5 * scale, Rgb(0x26, 0x26, 0x26));
+    draw_aa_circle(pixels, w, h, cx, cy, 7.5 * scale, Rgb(0xFF, 0xFF, 0xFF));
+    draw_aa_circle(pixels, w, h, cx, cy, 5.5 * scale, fill);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_color_picker_popover(
+    mem_dc: HDC,
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    scale: f32,
+    pal: &SettingsPalette,
+    fonts: &UiFonts,
+    anchor: RECT,
+    state: &mut AppState,
+    px: &impl Fn(i32) -> i32,
+) {
+    // The popover is modal: only its own controls (and the anchor button) stay clickable.
+    let anchor_hit = state
+        .hit_regions
+        .iter()
+        .find(|r| r.action == ControlAction::PickCustomAccent)
+        .copied();
+    state.hit_regions.clear();
+    if let Some(hit) = anchor_hit {
+        state.hit_regions.push(hit);
+    }
+
+    let pad = px(12);
+    let sv_h = px(152);
+    let hue_h = px(12);
+    let foot_h = px(30);
+    let gap = px(14);
+    let pop_right = anchor.right;
+    let pop_left = (pop_right - px(268)).max(px(16));
+    let pop_top = anchor.bottom + px(6);
+    let pop_bottom = pop_top + pad + sv_h + gap + hue_h + gap + foot_h + pad;
+    state.picker_rect = RECT {
+        left: pop_left,
+        top: pop_top,
+        right: pop_right,
+        bottom: pop_bottom,
+    };
+    let is_light = resolve_is_light(state.config.theme);
+    let r_card = 10.0 * scale;
+    let r_ctrl = 6.0 * scale;
+    draw_aa_shadow(pixels, w, h, pop_left, pop_top, pop_right, pop_bottom, r_card, is_light);
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        pop_left,
+        pop_top,
+        pop_right,
+        pop_bottom,
+        r_card,
+        pal.card_bg,
+        Some(pal.btn_border),
+    );
+
+    let (hue, sat, val) = state.picker_hsv;
+    let current = state.picker_color();
+
+    // Saturation (x) / value (y) plane.
+    let sv = RECT {
+        left: pop_left + pad,
+        top: pop_top + pad,
+        right: pop_right - pad,
+        bottom: pop_top + pad + sv_h,
+    };
+    fill_gradient_rounded_rect(pixels, w, h, sv, 7.0 * scale, |u, v| hsv_to_rgb(hue, u, 1.0 - v));
+    state.picker_sv_rect = sv;
+
+    // Hue rail.
+    let hue_rc = RECT {
+        left: sv.left,
+        top: sv.bottom + gap,
+        right: sv.right,
+        bottom: sv.bottom + gap + hue_h,
+    };
+    fill_gradient_rounded_rect(pixels, w, h, hue_rc, hue_h as f32 * 0.5, |u, _| {
+        hsv_to_rgb(u * 360.0, 1.0, 1.0)
+    });
+    state.picker_hue_rect = hue_rc;
+
+    let sv_w = (sv.right - sv.left) as f32;
+    let sv_hf = (sv.bottom - sv.top) as f32;
+    draw_picker_thumb(
+        pixels,
+        w,
+        h,
+        sv.left as f32 + sat * sv_w,
+        sv.top as f32 + (1.0 - val) * sv_hf,
+        scale,
+        Rgb::from(current),
+    );
+    draw_picker_thumb(
+        pixels,
+        w,
+        h,
+        hue_rc.left as f32 + (hue / 360.0).clamp(0.0, 1.0) * (hue_rc.right - hue_rc.left) as f32,
+        (hue_rc.top + hue_rc.bottom) as f32 * 0.5,
+        scale,
+        Rgb::from(hsv_to_rgb(hue, 1.0, 1.0)),
+    );
+    state.hit_regions.push(HitRegion {
+        rect: RECT {
+            left: sv.left - px(4),
+            top: sv.top - px(4),
+            right: sv.right + px(4),
+            bottom: sv.bottom + px(4),
+        },
+        action: ControlAction::ColorPickerSatVal,
+    });
+    state.hit_regions.push(HitRegion {
+        rect: RECT {
+            left: hue_rc.left - px(6),
+            top: hue_rc.top - px(7),
+            right: hue_rc.right + px(6),
+            bottom: hue_rc.bottom + px(7),
+        },
+        action: ControlAction::ColorPickerHue,
+    });
+
+    // Footer: swatch · hex field · 取消 / 完成
+    let fy = hue_rc.bottom + gap;
+    let swatch = RECT {
+        left: sv.left,
+        top: fy,
+        right: sv.left + foot_h,
+        bottom: fy + foot_h,
+    };
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        swatch.left,
+        swatch.top,
+        swatch.right,
+        swatch.bottom,
+        r_ctrl,
+        Rgb::from(current),
+        Some(pal.btn_border),
+    );
+    let hex_rc = RECT {
+        left: swatch.right + px(8),
+        top: fy,
+        right: swatch.right + px(8) + px(90),
+        bottom: fy + foot_h,
+    };
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        hex_rc.left,
+        hex_rc.top,
+        hex_rc.right,
+        hex_rc.bottom,
+        r_ctrl,
+        pal.seg_bg,
+        Some(if state.picker_hex_typing { pal.text_primary } else { pal.seg_border }),
+    );
+    let done_rc = RECT {
+        left: sv.right - px(52),
+        top: fy,
+        right: sv.right,
+        bottom: fy + foot_h,
+    };
+    let cancel_rc = RECT {
+        left: done_rc.left - px(6) - px(52),
+        top: fy,
+        right: done_rc.left - px(6),
+        bottom: fy + foot_h,
+    };
+    let hov_cancel = state.hovered == Some(ControlAction::ColorPickerCancel);
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        cancel_rc.left,
+        cancel_rc.top,
+        cancel_rc.right,
+        cancel_rc.bottom,
+        r_ctrl,
+        if hov_cancel { pal.btn_hover_bg } else { pal.btn_bg },
+        Some(pal.btn_border),
+    );
+    let hov_done = state.hovered == Some(ControlAction::ColorPickerDone);
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        done_rc.left,
+        done_rc.top,
+        done_rc.right,
+        done_rc.bottom,
+        r_ctrl,
+        if hov_done { pal.primary_hover_bg } else { pal.primary_bg },
+        None,
+    );
+    state.hit_regions.push(HitRegion {
+        rect: cancel_rc,
+        action: ControlAction::ColorPickerCancel,
+    });
+    state.hit_regions.push(HitRegion {
+        rect: done_rc,
+        action: ControlAction::ColorPickerDone,
+    });
+
+    let _ = GdiFlush();
+    let hex_text = if state.picker_hex_typing {
+        format!("#{}", state.picker_hex)
+    } else {
+        format_hex_color(current)
+    };
+    let text_rc = RECT {
+        left: hex_rc.left + px(10),
+        top: hex_rc.top,
+        right: hex_rc.right - px(6),
+        bottom: hex_rc.bottom,
+    };
+    SelectObject(mem_dc, fonts.body.into());
+    draw_text(
+        mem_dc,
+        &hex_text,
+        text_rc,
+        pal.text_primary,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if state.picker_hex_typing {
+        let caret_x = text_rc.left + text_width(mem_dc, &hex_text) + px(1);
+        fill_rect_px(
+            pixels,
+            w,
+            h,
+            caret_x,
+            hex_rc.top + px(8),
+            caret_x + px(1).max(1),
+            hex_rc.bottom - px(8),
+            pal.text_primary,
+        );
+    }
+    SelectObject(mem_dc, fonts.small.into());
+    draw_text(
+        mem_dc,
+        "取消",
+        cancel_rc,
+        pal.btn_fg,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    draw_text(
+        mem_dc,
+        "完成",
+        done_rc,
+        pal.primary_fg,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1699,7 +2342,7 @@ unsafe fn draw_candidate_preview_in_stage(
     font_face: &str,
     px: &impl Fn(i32) -> i32,
 ) {
-    let cpal = candidate_preview_palette(cfg.theme, cfg.highlight_style);
+    let cpal = candidate_preview_palette(cfg);
     let stage_h = stage.bottom - stage.top;
     let max_stage_w = (stage.right - stage.left - px(28)).max(px(180));
     let max_panel_h = (stage_h - px(14)).max(px(64));
@@ -2437,6 +3080,35 @@ fn scroll_to_track_y(state: &mut AppState, y: i32) {
 }
 
 unsafe fn handle_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
+    if state.color_picker_open {
+        let act = state
+            .hit_regions
+            .iter()
+            .find(|r| rect_contains(r.rect, x, y))
+            .map(|r| r.action);
+        match act {
+            Some(ControlAction::ColorPickerSatVal) | Some(ControlAction::ColorPickerHue) => {
+                state.picker_drag = Some(if act == Some(ControlAction::ColorPickerHue) {
+                    PickerDrag::Hue
+                } else {
+                    PickerDrag::SatVal
+                });
+                let _ = SetCapture(hwnd);
+                state.picker_drag_to(x, y);
+            }
+            Some(ControlAction::ColorPickerCancel) => state.close_color_picker(false),
+            Some(ControlAction::ColorPickerDone) | Some(ControlAction::PickCustomAccent) => {
+                state.close_color_picker(true)
+            }
+            _ => {
+                if !rect_contains(state.picker_rect, x, y) {
+                    state.close_color_picker(true);
+                }
+            }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     if state.font_picker_open && rect_contains(state.scrollbar_track_rect, x, y) {
         state.dragging_scrollbar = true;
         let _ = SetCapture(hwnd);
@@ -2479,6 +3151,28 @@ unsafe fn handle_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
                 state.persist_and_push();
             }
         }
+        ControlAction::SetAccent(idx) => {
+            let next = if idx == 0 {
+                String::new()
+            } else {
+                ACCENT_PRESETS
+                    .get(idx - 1)
+                    .map(|&(_, hex)| hex.to_owned())
+                    .unwrap_or_default()
+            };
+            if state.config.accent_color != next {
+                state.config.accent_color = next;
+                state.persist_and_push();
+            }
+        }
+        ControlAction::PickCustomAccent => {
+            state.open_color_picker();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ControlAction::ColorPickerSatVal
+        | ControlAction::ColorPickerHue
+        | ControlAction::ColorPickerDone
+        | ControlAction::ColorPickerCancel => {}
         ControlAction::PickFont => {
             if state.font_picker_open {
                 state.font_picker_open = false;
@@ -2720,6 +3414,11 @@ unsafe extern "system" fn wnd_proc(
                     state.tracking_mouse = true;
                 }
                 let (x, y) = signed_lo_hi(lparam.0);
+                if state.picker_drag.is_some() {
+                    state.picker_drag_to(x, y);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if state.dragging_scrollbar && state.font_picker_open {
                     scroll_to_track_y(state, y);
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2754,6 +3453,12 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                if state.picker_drag.take().is_some() {
+                    let _ = ReleaseCapture();
+                    state.picker_flush();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if state.dragging_scrollbar {
                     state.dragging_scrollbar = false;
                     let _ = ReleaseCapture();
@@ -2778,6 +3483,13 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_CHAR => {
+                if state.color_picker_open {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        state.picker_type_hex(ch);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
                 if state.font_picker_open {
                     let code = wparam.0 as u32;
                     if code == 0x08 {
@@ -2796,6 +3508,17 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_KEYDOWN => {
+                if state.color_picker_open {
+                    let vk = wparam.0 as u16;
+                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                        if state.picker_drag.take().is_some() {
+                            let _ = ReleaseCapture();
+                        }
+                        state.close_color_picker(vk == VK_RETURN.0);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
+                }
                 if state.font_picker_open {
                     let vk = wparam.0 as u16;
                     let max_scroll = state
@@ -2859,7 +3582,9 @@ fn render_offscreen_bmp_preview(
     theme_override: Option<ThemeMode>,
     layout_override: Option<CandidateLayout>,
     highlight_override: Option<HighlightStyle>,
+    accent_override: Option<String>,
     open_font_picker: bool,
+    open_color_picker: bool,
 ) -> Result<(), String> {
     let (mut cfg, connected) = load_initial_config();
     if let Some(t) = theme_override {
@@ -2871,9 +3596,16 @@ fn render_offscreen_bmp_preview(
     if let Some(hl) = highlight_override {
         cfg.highlight_style = hl;
     }
+    if let Some(accent) = accent_override {
+        cfg.accent_color = accent;
+        cfg = cfg.normalized();
+    }
     let mut state = AppState::new(cfg, connected);
     if open_font_picker {
         state.open_font_picker();
+    }
+    if open_color_picker {
+        state.open_color_picker();
     }
     let scale = 1.5_f32;
     let w = ((LOGICAL_W as f32) * scale).round() as i32;
@@ -2937,6 +3669,23 @@ fn render_offscreen_bmp_preview(
     Ok(())
 }
 
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn hsv_roundtrip_matches_presets() {
+        for &(_, hex) in ACCENT_PRESETS {
+            let c = parse_hex_color(hex).unwrap();
+            let (h, s, v) = rgb_to_hsv(c);
+            assert_eq!(hsv_to_rgb(h, s, v), c, "{hex}");
+        }
+        assert_eq!(hsv_to_rgb(0.0, 0.0, 1.0), (255, 255, 255));
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), (255, 0, 0));
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 0.0), (0, 0, 0));
+    }
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2946,7 +3695,9 @@ fn main() {
     let mut theme_override: Option<ThemeMode> = None;
     let mut layout_override: Option<CandidateLayout> = None;
     let mut highlight_override: Option<HighlightStyle> = None;
+    let mut accent_override: Option<String> = None;
     let mut open_font_picker = false;
+    let mut open_color_picker = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2955,6 +3706,13 @@ fn main() {
             }
             "--open-font-picker" => {
                 open_font_picker = true;
+            }
+            "--open-color-picker" => {
+                open_color_picker = true;
+            }
+            "--accent" => {
+                // `--accent none` forces the monochrome default.
+                accent_override = args.next().map(|a| if a == "none" { String::new() } else { a });
             }
             "--theme" => {
                 if let Some(t) = args.next() {
@@ -2993,7 +3751,9 @@ fn main() {
             theme_override,
             layout_override,
             highlight_override,
+            accent_override,
             open_font_picker,
+            open_color_picker,
         ) {
             eprintln!("render preview failed: {err}");
             std::process::exit(1);

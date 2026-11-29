@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub use decoder::{CandidateItem, CandidateKind, DecoderConfig, RichDecodeOutcome};
 pub use model::Model;
 pub use reranker::Reranker;
-pub use user_dict::{LearnConfig, UserMemory, UserStats};
+pub use user_dict::{is_learnable_english, LearnConfig, UserMemory, UserStats};
 
 /// A piece of the text before the caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,14 @@ impl Engine {
 
     pub fn active_user_words(&self) -> Vec<(String, f32, bool)> {
         self.user_memory.active_words_summary()
+    }
+
+    pub fn active_english_words(&self) -> Vec<(String, f32)> {
+        self.user_memory.active_english_words_summary()
+    }
+
+    pub fn suggest_english(&self, raw_keys: &str, limit: usize) -> Vec<String> {
+        self.user_memory.suggest_english_words(raw_keys, limit)
     }
 
     pub fn load_user_dict(&mut self, path: &Path) -> std::io::Result<()> {
@@ -1712,5 +1720,94 @@ mod tests {
         assert!(!decode_rich_with_user(&model, None, None, "zhon", "", 50, &cfg)
             .items
             .is_empty());
+    }
+
+    #[test]
+    fn rich_decode_learns_frequent_long_english_and_predicts_without_hijacking_pinyin_top1() {
+        use crate::decoder::decode_rich_with_user;
+
+        let mut model = make_toy_model();
+        let _ = &mut model;
+        let cfg = DecoderConfig::default();
+        let mut user = UserMemory::default();
+
+        // 1. Before learning, non-pinyin `nilot` / `antig` stay empty (anti-pollution).
+        assert!(decode_rich_with_user(&model, None, Some(&user), "nilot", "", 20, &cfg)
+            .items
+            .is_empty());
+
+        // 2. Committing `NiloToon` once only stages it; committing twice promotes it.
+        user.record_commit(&model, "NiloToon", "NiloToon", "", None, None);
+        assert!(decode_rich_with_user(&model, None, Some(&user), "nilot", "", 20, &cfg)
+            .items
+            .is_empty());
+        user.record_commit(&model, "NiloToon", "NiloToon", "", None, None);
+        assert_eq!(user.stats().active_english_words, 1);
+
+        // Non-pinyin prefix `nilot` now predicts `NiloToon` at #1 followed by raw `nilot`.
+        let nilot_out = decode_rich_with_user(&model, None, Some(&user), "nilot", "", 20, &cfg);
+        assert_eq!(
+            nilot_out
+                .items
+                .iter()
+                .map(|it| it.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["NiloToon", "nilot"]
+        );
+
+        // Unreachable / non-initial `vsco` (`vscode`) also predicts after 2 commits.
+        user.record_commit(&model, "vscode", "vscode", "", None, None);
+        user.record_commit(&model, "vscode", "vscode", "", None, None);
+        let vsco_out = decode_rich_with_user(&model, None, Some(&user), "vsco", "", 20, &cfg);
+        assert_eq!(
+            vsco_out.items.first().map(|it| it.text.as_str()),
+            Some("vscode")
+        );
+
+        // 3. Valid pinyin (`xian` vs learned `xianlong`):
+        // Learn `xianlong` (an 8-char ASCII identifier starting with valid pinyin `xian`).
+        let base_xian = decode_rich_with_user(&model, None, None, "xian", "", 20, &cfg);
+        user.record_commit(&model, "xianlong", "xianlong", "", None, None);
+        user.record_commit(&model, "xianlong", "xianlong", "", None, None);
+        let xian_out = decode_rich_with_user(&model, None, Some(&user), "xian", "", 20, &cfg);
+        assert_eq!(
+            xian_out.items[0].text, base_xian.items[0].text,
+            "Chinese top-1 must stay intact"
+        );
+        assert!(
+            xian_out
+                .items
+                .iter()
+                .take(3)
+                .any(|it| it.text == "xianlong"),
+            "learned long English should surface on page 1: {:?}",
+            xian_out.items
+        );
+
+        // Multi-syllable valid pinyin `kuaile` + learned `kuaile_app`: Chinese #1 stays,
+        // `first_char_offset` shifts accurately to point to the first PrefixChar!
+        user.record_commit(&model, "kuaile_app", "kuaile_app", "", None, None);
+        user.record_commit(&model, "kuaile_app", "kuaile_app", "", None, None);
+        let kuaile_out = decode_rich_with_user(&model, None, Some(&user), "kuaile", "", 20, &cfg);
+        assert_eq!(kuaile_out.items[0].text, "快乐");
+        let eng_pos = kuaile_out
+            .items
+            .iter()
+            .position(|it| it.text == "kuaile_app")
+            .expect("kuaile_app should appear");
+        assert!(eng_pos >= 1 && eng_pos <= 2, "got {eng_pos}: {:?}", kuaile_out.items);
+        if let Some(off) = kuaile_out.first_char_offset {
+            assert_eq!(kuaile_out.items[off].kind, CandidateKind::PrefixChar);
+        }
+
+        // 4. Undo removes/demotes learned English word immediately.
+        let mut eng = Engine::with_model(Arc::new(model));
+        eng.convert("antigravity", 10);
+        eng.commit("antigravity");
+        eng.convert("antigravity", 10);
+        eng.commit("antigravity");
+        assert!(eng.convert("antig", 10).contains(&"antigravity".to_owned()));
+        assert!(eng.undo());
+        assert!(!eng.convert("antig", 10).contains(&"antigravity".to_owned()));
     }
 }

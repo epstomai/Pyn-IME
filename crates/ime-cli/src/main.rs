@@ -127,17 +127,21 @@ fn serve_interactive(engine: &mut Engine) -> io::Result<()> {
         if cmd == ":learn" {
             let st = engine.user_stats();
             println!(
-                "自学习状态: enabled={} | steps={} | 激活词库偏好={} | 激活新词(OOV)={} | 待晋升暂存={} | 上下文二元={}",
+                "自学习状态: enabled={} | steps={} | 激活词库偏好={} | 激活新词(OOV)={} | 激活长英文={} | 待晋升暂存={} | 上下文二元={}",
                 engine.learn_config().enabled,
                 st.total_steps,
                 st.active_vocab_words,
                 st.active_oov_words,
+                st.active_english_words,
                 st.staged_words,
                 st.active_bigrams
             );
             for (word, boost, is_oov) in engine.active_user_words().into_iter().take(20) {
                 let kind = if is_oov { "OOV" } else { "词库" };
                 println!("  - {word} ({kind}, boost=+{boost:.2})");
+            }
+            for (word, eff) in engine.active_english_words().into_iter().take(20) {
+                println!("  - {word} (英文, count={eff:.2})");
             }
             continue;
         }

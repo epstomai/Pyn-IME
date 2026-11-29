@@ -1,16 +1,23 @@
 package com.pyn.ime
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.res.ColorStateList
 import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.Editable
+import android.text.InputFilter
+import android.text.TextWatcher
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -105,6 +112,165 @@ class SettingsActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(16) })
 
+        // Keyboard accent color: presets + custom #RRGGBB
+        val accentLabel = TextView(this).apply {
+            text = "键盘主题色"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(palette.subText)
+        }
+        root.addView(accentLabel, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val swatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        val swatches = ArrayList<TextView>()
+        val previewDot = View(this)
+        val customLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(palette.keyText)
+        }
+        val switches = ArrayList<Switch>()
+
+        fun tintSwitches() {
+            val cur = prefs.accentColor
+            val accent = if (cur == 0) KeyboardTheme.defaultAccent(this) else cur
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            switches.forEach { sw ->
+                sw.thumbTintList = ColorStateList(states, intArrayOf(accent, palette.keyPressedBg))
+                sw.trackTintList = ColorStateList(states, intArrayOf(
+                    KeyboardTheme.blend(palette.barBg, accent, 0.55f), palette.chipBg
+                ))
+            }
+        }
+
+        fun renderAccent() {
+            val cur = prefs.accentColor
+            val effective = if (cur == 0) KeyboardTheme.defaultAccent(this) else cur
+            KeyboardTheme.PRESETS.forEachIndexed { i, (_, color) ->
+                val shown = if (color == 0) KeyboardTheme.defaultAccent(this) else color
+                val selected = cur == color
+                swatches[i].background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(shown)
+                    if (selected) setStroke(dp(3), palette.keyText)
+                }
+                swatches[i].text = if (selected) "✓" else ""
+                swatches[i].setTextColor(KeyboardTheme.readableOn(shown))
+            }
+            previewDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(effective)
+            }
+            val isCustom = cur != 0 && KeyboardTheme.PRESETS.none { it.second == cur }
+            customLabel.text = if (isCustom) "自定义 · ${KeyboardTheme.formatHex(cur)}"
+            else "当前 · ${KeyboardTheme.formatHex(effective)}"
+            tintSwitches()
+        }
+
+        fun openColorPicker() {
+            val cur = prefs.accentColor
+            val start = if (cur == 0) KeyboardTheme.defaultAccent(this) else cur
+            val picker = HsvColorPickerView(this).apply { setColor(start) }
+            val swatch = View(this)
+            fun paintSwatch(c: Int) {
+                swatch.background = GradientDrawable().apply {
+                    setColor(c)
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
+            paintSwatch(start)
+            val hexEdit = EditText(this).apply {
+                setText(KeyboardTheme.formatHex(start))
+                isSingleLine = true
+                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                filters = arrayOf(InputFilter.LengthFilter(7))
+            }
+            var syncing = false
+            picker.onColorChanged = { c ->
+                paintSwatch(c)
+                syncing = true
+                hexEdit.setText(KeyboardTheme.formatHex(c))
+                syncing = false
+            }
+            hexEdit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (syncing) return
+                    val raw = s?.toString()?.trim()?.removePrefix("#") ?: return
+                    if (raw.length != 6) return
+                    KeyboardTheme.parseHex(raw)?.let {
+                        picker.setColor(it)
+                        paintSwatch(it)
+                    }
+                }
+            })
+            val content = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(12), dp(20), 0)
+                addView(picker, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ))
+                addView(LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(14), 0, 0)
+                    addView(swatch, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
+                    addView(hexEdit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                })
+            }
+            AlertDialog.Builder(this)
+                .setTitle("自定义主题色")
+                .setView(content)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定") { _, _ ->
+                    prefs.accentColor = picker.color or 0xFF000000.toInt()
+                    renderAccent()
+                }
+                .show()
+        }
+
+        KeyboardTheme.PRESETS.forEach { (name, color) ->
+            val sw = TextView(this).apply {
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                contentDescription = "主题色：$name"
+                setOnClickListener {
+                    prefs.accentColor = color
+                    renderAccent()
+                }
+            }
+            swatches.add(sw)
+            swatchRow.addView(sw, LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) })
+        }
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(swatchRow)
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val customRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener { openColorPicker() }
+        }
+        customRow.addView(previewDot, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(10) })
+        customRow.addView(customLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        customRow.addView(Button(this).apply {
+            text = "调色板…"
+            setOnClickListener { openColorPicker() }
+        })
+        root.addView(customRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
         // Switches
         fun addSwitch(label: String, initial: Boolean, onToggle: (Boolean) -> Unit) {
             val row = LinearLayout(this).apply {
@@ -126,6 +292,7 @@ class SettingsActivity : Activity() {
                 }
             }
             row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            switches.add(sw)
             row.addView(sw)
             root.addView(row)
         }
@@ -137,6 +304,7 @@ class SettingsActivity : Activity() {
         addSwitch("按键震动反馈", prefs.hapticEnabled) { prefs.hapticEnabled = it }
         addSwitch("按键气泡预览", prefs.keyPreviewEnabled) { prefs.keyPreviewEnabled = it }
 
+        renderAccent()
         setContentView(ScrollView(this).apply { addView(root) })
 
         ModelManager.addListener(modelListener)

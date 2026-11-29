@@ -764,6 +764,39 @@ impl TextService_Impl {
         (ok, pre_ctx)
     }
 
+    fn refresh_english_suggestions_from_server(&self, poll_config_fallback: bool) {
+        let eng_keys_opt = {
+            let mut st = self.inner.borrow_mut();
+            if st.session.take_english_suggest_needed() {
+                Some(st.session.keys().to_owned())
+            } else {
+                None
+            }
+        };
+        if let Some(eng_keys) = eng_keys_opt {
+            let resp = self.inner.borrow_mut().send_ipc(&IpcRequest::SuggestEnglish {
+                keys: eng_keys.clone(),
+                limit: 15,
+            });
+            if let Some(IpcResponse::Candidates {
+                candidates,
+                config_revision,
+                ..
+            }) = resp
+            {
+                let mut st = self.inner.borrow_mut();
+                if st.session.keys() == eng_keys && !candidates.is_empty() {
+                    st.session.set_candidates(candidates);
+                }
+                if config_revision != 0 && config_revision != st.config_revision {
+                    st.sync_config_from_server(true);
+                }
+            }
+        } else if poll_config_fallback {
+            self.inner.borrow_mut().sync_config_from_server(false);
+        }
+    }
+
     fn apply_shift_toggle_action(&self, pic: Option<&ITfContext>, action: KeyAction) {
         self.sync_mode_compartment();
         match action {
@@ -821,6 +854,8 @@ impl TextService_Impl {
                         let mut st = self.inner.borrow_mut();
                         st.session.set_candidates(vec![rem_keys]);
                     }
+                } else {
+                    self.refresh_english_suggestions_from_server(false);
                 }
                 self.inner.borrow_mut().render_candidates();
             }
@@ -954,7 +989,7 @@ impl TextService_Impl {
                             st.last_caret_rect = Some(rc);
                         }
                     }
-                    self.inner.borrow_mut().sync_config_from_server(false);
+                    self.refresh_english_suggestions_from_server(true);
                 }
                 self.inner.borrow_mut().render_candidates();
                 true

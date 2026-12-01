@@ -170,8 +170,15 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo binstall --no-confirm cargo-ndk
 
       - name: Set up Android SDK & NDK
         shell: bash

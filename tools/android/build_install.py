@@ -64,7 +64,7 @@ def main() -> None:
                 "ndk",
                 "-t",
                 "arm64-v8a",
-                "-p",
+                "--platform",
                 "29",
                 "-o",
                 str(JNI_OUT),

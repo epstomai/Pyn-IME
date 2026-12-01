@@ -101,7 +101,7 @@ def sdk_dir() -> Path:
 
 def build_android(version: str, android_version_code: int | None = None) -> Path:
     android.ensure_mobile_model(False)
-    run(["cargo", "ndk", "-t", "arm64-v8a", "-p", "29", "-o", str(android.JNI_OUT),
+    run(["cargo", "ndk", "-t", "arm64-v8a", "--platform", "29", "-o", str(android.JNI_OUT),
          "build", "--release", "-p", "ime-android"])
 
     env = os.environ.copy()

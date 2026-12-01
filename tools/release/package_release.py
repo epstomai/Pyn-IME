@@ -99,7 +99,7 @@ def sdk_dir() -> Path:
     sys.exit("Android SDK not found (ANDROID_HOME / local.properties)")
 
 
-def build_android(version: str) -> Path:
+def build_android(version: str, android_version_code: int | None = None) -> Path:
     android.ensure_mobile_model(False)
     run(["cargo", "ndk", "-t", "arm64-v8a", "-p", "29", "-o", str(android.JNI_OUT),
          "build", "--release", "-p", "ime-android"])
@@ -108,13 +108,27 @@ def build_android(version: str) -> Path:
     java_home = android.find_java_home()
     if java_home:
         env["JAVA_HOME"] = java_home
-        env["PATH"] = f"{java_home}\\bin;{env.get('PATH', '')}"
+        env["PATH"] = f"{Path(java_home) / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     gradlew = android.ANDROID_DIR / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    run([str(gradlew), "assembleRelease"], cwd=android.ANDROID_DIR, env=env)
+    if os.name != "nt":
+        gradlew.chmod(gradlew.stat().st_mode | 0o111)
+    gradle_args = [str(gradlew), "assembleRelease", f"-PpynVersionName={version}"]
+    if android_version_code is not None:
+        gradle_args.append(f"-PpynVersionCode={android_version_code}")
+    run(gradle_args, cwd=android.ANDROID_DIR, env=env)
     unsigned = android.ANDROID_DIR / "app" / "build" / "outputs" / "apk" / "release" / "app-release-unsigned.apk"
 
-    tools = sorted((sdk_dir() / "build-tools").iterdir(), key=lambda p: p.name)[-1]
     ext = ".exe" if os.name == "nt" else ""
+    build_tools_candidates = [
+        p for p in (sdk_dir() / "build-tools").iterdir()
+        if p.is_dir() and (p / f"zipalign{ext}").is_file()
+    ]
+    if not build_tools_candidates:
+        sys.exit(f"no Android SDK build-tools containing zipalign{ext} found under {sdk_dir() / 'build-tools'}")
+    tools = sorted(
+        build_tools_candidates,
+        key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)),
+    )[-1]
     aligned = DIST / "app-release-aligned.apk"
     out = DIST / f"Pyn-{version}-android-arm64.apk"
     run([str(tools / f"zipalign{ext}"), "-f", "-p", "4", str(unsigned), str(aligned)])
@@ -143,6 +157,11 @@ def sha256(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--version", default=None)
+    p.add_argument(
+        "--android-version-code",
+        type=int,
+        default=(int(os.environ["PYN_ANDROID_VERSION_CODE"]) if os.environ.get("PYN_ANDROID_VERSION_CODE") else None),
+    )
     p.add_argument("--skip-windows", action="store_true")
     p.add_argument("--skip-android", action="store_true")
     args = p.parse_args()
@@ -153,7 +172,7 @@ def main() -> None:
     if not args.skip_windows:
         outputs.append(build_windows(version))
     if not args.skip_android:
-        outputs.append(build_android(version))
+        outputs.append(build_android(version, android_version_code=args.android_version_code))
 
     sums = DIST / "SHA256SUMS.txt"
     lines = [f"{sha256(o)}  {o.name}" for o in outputs]

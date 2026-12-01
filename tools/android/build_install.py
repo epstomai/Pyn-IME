@@ -80,7 +80,7 @@ def main() -> None:
     java_home = find_java_home()
     if java_home:
         env["JAVA_HOME"] = java_home
-        env["PATH"] = f"{java_home}\\bin;{env.get('PATH', '')}"
+        env["PATH"] = f"{Path(java_home) / 'bin'}{os.pathsep}{env.get('PATH', '')}"
 
     gradlew = ANDROID_DIR / ("gradlew.bat" if os.name == "nt" else "gradlew")
     run([str(gradlew), "assembleDebug"], cwd=ANDROID_DIR, env=env)

@@ -97,7 +97,7 @@ target/release/ime-slim.exe --in models/ime_model.bin --out models/ime_model_mob
 - **Windows**：TSF（x64 + x86）、`ime-server`、`ime-settings` 以静态 CRT 链接（无需 VC++ 运行库），构建于独立的 `target/dist`；压缩包附带 `install.cmd` / `uninstall.cmd`（`tools/windows/release/`），无需 Python，自动请求管理员权限完成注册、AppContainer 授权、开机自启与开始菜单“Pyn 设置”快捷方式；
 - **Android**：非 debuggable 的 release APK（arm64-v8a，内置精简模型），签名密钥取自 `PYN_KEYSTORE` / `PYN_KEYSTORE_PASS` / `PYN_KEY_ALIAS` / `PYN_KEY_PASS`，未设置时使用本机 Android debug 密钥（可直接覆盖 `build_install.py` 安装的开发版）；
 - **GitHub Actions 自动发布**（[.github/workflows/release.yml](.github/workflows/release.yml)）：
-  - 推送 `main` 自动构建并更新滚动预发布 `nightly`；推送 `v*` tag（或在 Actions 中手动触发 `Release` 工作流）自动发布对应版本的 GitHub Release；
+  - 每次推送 `main` 都会自动构建并发布下一个正式 `vX.Y.Z` Release（若已上调 `Cargo.toml` 版本则使用新版本号，否则自动递增补丁号）；推送 `v*` tag（或在 Actions 中手动触发 `Release` 工作流）则会按指定版本号发布正式 Release；
   - 模型文件由 [tools/release/fetch_models.py](tools/release/fetch_models.py) 自动拉取（优先使用 `models-latest` Release、仓库变量 `PYN_MODELS_TAG` 或最新正式 Release 中的模型；若重新训练模型，只需将 `ime_model.bin` 与 `reranker.bin` 上传到 `models-latest` Release 即可）；
   - 如需长期一致的 Android APK 覆盖安装签名，可在仓库 Settings → Secrets and variables → Actions 中配置 `PYN_KEYSTORE_BASE64`、`PYN_KEYSTORE_PASS`、`PYN_KEY_ALIAS` 与 `PYN_KEY_PASS`。
 

@@ -58,7 +58,7 @@ def resolve_models_tag(repo: str, explicit_tag: str, exclude_tag: str) -> str:
 
     for r in candidates:
         t = r.get("tag_name", "")
-        if not t or t == exclude_tag or t == "nightly" or r.get("prerelease"):
+        if not t or t == exclude_tag or r.get("prerelease"):
             continue
         if has_models(r):
             return t

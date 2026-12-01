@@ -9,15 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (leave empty to update nightly)'
+        description: 'Release tag (e.g. v0.2.0; leave empty to auto-bump next vX.Y.Z)'
         required: false
         default: ''
         type: string
-      prerelease:
-        description: 'Mark manual release as prerelease'
-        required: false
-        default: false
-        type: boolean
       models_tag:
         description: 'Release tag carrying models (default: auto-detect)'
         required: false
@@ -28,8 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag) || 'nightly' }}
-  cancel-in-progress: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && !(github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
+  group: release
+  cancel-in-progress: false
 
 jobs:
   prepare:
@@ -37,9 +32,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
       android_version_code: ${{ steps.meta.outputs.android_version_code }}
-      short_sha: ${{ steps.meta.outputs.short_sha }}
       models_tag: ${{ steps.meta.outputs.models_tag }}
     steps:
       - name: Checkout
@@ -59,7 +52,6 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
           MODELS_TAG_INPUT: ${{ inputs.models_tag }}
           PYN_MODELS_TAG_VAR: ${{ vars.PYN_MODELS_TAG }}
         run: |
@@ -69,34 +61,18 @@ jobs:
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
             TAG="$INPUT_TAG"
           else
-            TAG="nightly"
+            TAG="$(python tools/release/next_version.py --repo "$GITHUB_REPOSITORY")"
           fi
 
-          if [[ "$TAG" == "nightly" ]]; then
-            VERSION="nightly"
-            PRERELEASE="true"
-          else
-            VERSION="${TAG#v}"
-            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-              PRERELEASE="$INPUT_PRERELEASE"
-            elif [[ "$TAG" == *-* ]]; then
-              PRERELEASE="true"
-            else
-              PRERELEASE="false"
-            fi
-          fi
-
+          VERSION="${TAG#v}"
           ANDROID_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          SHORT_SHA="${GITHUB_SHA::7}"
           MODELS_ARG="${MODELS_TAG_INPUT:-$PYN_MODELS_TAG_VAR}"
           MODELS_TAG="$(python tools/release/fetch_models.py --repo "$GITHUB_REPOSITORY" --tag "$MODELS_ARG" --exclude-tag "$TAG" --resolve-only)"
 
           {
             echo "tag=$TAG"
             echo "version=$VERSION"
-            echo "prerelease=$PRERELEASE"
             echo "android_version_code=$ANDROID_VERSION_CODE"
-            echo "short_sha=$SHORT_SHA"
             echo "models_tag=$MODELS_TAG"
           } >> "$GITHUB_OUTPUT"
 
@@ -280,51 +256,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
-          MODELS_TAG: ${{ needs.prepare.outputs.models_tag }}
         run: |
           set -euo pipefail
-          if [[ "$TAG" == "nightly" ]]; then
-            COMMIT_SUBJECT="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]' 2>/dev/null || echo "")"
-            printf '%s\n' \
-              '基于 `main` 分支自动构建的滚动预发布版本。' \
-              '' \
-              "- 提交：\`${GITHUB_SHA}\`（${COMMIT_SUBJECT}）" \
-              "- 模型来源：\`${MODELS_TAG}\`" \
-              "- 工作流运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              > notes.md
-            if gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
-                -f sha="$GITHUB_SHA" -F force=true
-              gh release upload nightly dist/* --repo "$GITHUB_REPOSITORY" --clobber
-              gh release edit nightly --repo "$GITHUB_REPOSITORY" \
-                --prerelease --latest=false \
-                --title "Pyn Nightly (${SHORT_SHA})" \
-                --notes-file notes.md
-            else
-              gh release create nightly dist/* --repo "$GITHUB_REPOSITORY" \
-                --target "$GITHUB_SHA" \
-                --prerelease --latest=false \
-                --title "Pyn Nightly (${SHORT_SHA})" \
-                --notes-file notes.md
-            fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            FLAGS=()
-            if [[ "$PRERELEASE" == "true" ]]; then
-              FLAGS+=(--prerelease --latest=false)
-            else
-              FLAGS+=(--latest)
-            fi
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
-            else
-              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-                --target "$GITHUB_SHA" \
-                --title "Pyn ${VERSION}" \
-                --generate-notes \
-                "${FLAGS[@]}"
-            fi
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Pyn ${VERSION}" \
+              --generate-notes \
+              --latest
           fi
 
           RELEASE_URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"

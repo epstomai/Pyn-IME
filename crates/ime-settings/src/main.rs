@@ -8,6 +8,8 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ime_ipc::config::{
     accent_highlight, format_hex_color, parse_hex_color, CandidateLayout, HighlightStyle, ImeConfig, ThemeMode,
@@ -15,6 +17,11 @@ use ime_ipc::config::{
 };
 use ime_ipc::pipe::{to_wide_null, NamedPipeClient};
 use ime_ipc::protocol::{IpcRequest, IpcResponse, DEFAULT_PIPE_NAME};
+use ime_ipc::updater::{
+    check_for_update_and_save, default_update_state_path, download_and_prepare_update,
+    launch_update_installer, resolve_install_dir, unix_now, ReleaseInfo, UpdateState,
+    CURRENT_VERSION, RELEASES_PAGE_URL,
+};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE,
     WPARAM,
@@ -29,9 +36,9 @@ use windows::Win32::Graphics::Gdi::{
     GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, GB2312_CHARSET, HDC,
-    HFONT, LOGFONTW, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TEXTMETRICW,
-    TRANSPARENT,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS,
+    GB2312_CHARSET, HDC, HFONT, LOGFONTW, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -44,14 +51,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowW, GetClientRect, GetMessageW, GetSystemMetrics, LoadCursorW, LoadImageW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCLIENT, IDC_ARROW, IDC_HAND,
     IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    SM_CYSMICON, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
     WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows_core::{BOOL, PCWSTR};
@@ -60,7 +68,9 @@ const CLASS_NAME: &str = "PynSettingsWnd";
 const WINDOW_TITLE: &str = "Pyn 设置";
 const MUTEX_NAME: &str = r"Local\PynSettingsMutex_v1";
 const LOGICAL_W: i32 = 580;
-const LOGICAL_H: i32 = 892;
+const LOGICAL_H: i32 = 944;
+const WM_APP_UPDATE_EVENT: u32 = WM_APP + 1;
+const WM_APP_SHOW_UPDATE_PROMPT: u32 = WM_APP + 2;
 
 const CURATED_CJK_FONTS: &[&str] = &[
     "MiSans",
@@ -490,9 +500,45 @@ enum ControlAction {
     ToggleToast,
     ToggleLearning,
     ToggleCsAiBoost,
+    ToggleAutoCheckUpdates,
+    CheckUpdatesNow,
+    OpenUpdateModal,
+    CloseUpdateModal,
+    StartUpdateInstall,
+    DismissUpdateVersion,
+    OpenReleasePage,
     OpenUserDictLocation,
     ResetDefaults,
     CloseWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading { downloaded: u64, total: u64 },
+    Verifying,
+    Launching,
+    Error(String),
+}
+
+impl UpdatePhase {
+    fn is_busy_installing(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Verifying | Self::Launching
+        )
+    }
+}
+
+struct UpdateShared {
+    phase: UpdatePhase,
+    latest: Option<ReleaseInfo>,
+    pending_open_modal: bool,
+    pending_close_window: bool,
+    status_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -534,6 +580,9 @@ struct AppState {
     picker_dirty: bool,
     /// Any accent change happened since the picker opened (cancel must restore it).
     picker_changed: bool,
+    update_modal_open: bool,
+    update_modal_rect: RECT,
+    update_shared: Arc<Mutex<UpdateShared>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -549,6 +598,20 @@ impl AppState {
         } else {
             "引擎未运行 · 修改已保存到本地配置".to_owned()
         };
+        let cached_update = UpdateState::load_from(&default_update_state_path());
+        let cached_rel = cached_update.available_update().cloned();
+        let initial_phase = if cached_rel.is_some() {
+            UpdatePhase::Available
+        } else {
+            UpdatePhase::Idle
+        };
+        let update_shared = Arc::new(Mutex::new(UpdateShared {
+            phase: initial_phase,
+            latest: cached_rel,
+            pending_open_modal: false,
+            pending_close_window: false,
+            status_override: None,
+        }));
         Self {
             hwnd: HWND::default(),
             config,
@@ -580,7 +643,157 @@ impl AppState {
             picker_hex_typing: false,
             picker_dirty: false,
             picker_changed: false,
+            update_modal_open: false,
+            update_modal_rect: RECT::default(),
+            update_shared,
         }
+    }
+
+    fn update_snapshot(&self) -> (UpdatePhase, Option<ReleaseInfo>) {
+        let guard = self.update_shared.lock().unwrap();
+        (guard.phase.clone(), guard.latest.clone())
+    }
+
+    fn start_background_check(&mut self, open_modal_if_found: bool) {
+        {
+            let mut guard = self.update_shared.lock().unwrap();
+            if matches!(guard.phase, UpdatePhase::Checking) || guard.phase.is_busy_installing() {
+                if open_modal_if_found && guard.latest.is_some() {
+                    self.update_modal_open = true;
+                }
+                return;
+            }
+            guard.phase = UpdatePhase::Checking;
+            guard.status_override = Some("正在检查 GitHub 最新版本…".to_owned());
+        }
+        self.status_note = "正在检查 GitHub 最新版本…".to_owned();
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        let shared = Arc::clone(&self.update_shared);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let state_path = default_update_state_path();
+            let res = check_for_update_and_save(&state_path);
+            {
+                let mut guard = shared.lock().unwrap();
+                match res {
+                    Ok((new_state, is_newer)) => {
+                        if is_newer {
+                            guard.latest = new_state.available_update().cloned();
+                            guard.phase = UpdatePhase::Available;
+                            if let Some(ref rel) = guard.latest {
+                                guard.status_override =
+                                    Some(format!("发现新版本 v{}（当前 v{}）", rel.version, CURRENT_VERSION));
+                            }
+                            if open_modal_if_found {
+                                guard.pending_open_modal = true;
+                            }
+                        } else {
+                            guard.latest = None;
+                            guard.phase = UpdatePhase::UpToDate;
+                            guard.status_override =
+                                Some(format!("当前已是最新版本 v{CURRENT_VERSION}"));
+                        }
+                    }
+                    Err(err) => {
+                        guard.phase = UpdatePhase::Error(err.clone());
+                        guard.status_override = Some(format!("检查更新失败：{err}"));
+                    }
+                }
+            }
+            post_update_event(hwnd_raw);
+        });
+    }
+
+    fn start_background_install(&mut self) {
+        let Some(rel) = self.update_shared.lock().unwrap().latest.clone() else {
+            return;
+        };
+        {
+            let mut guard = self.update_shared.lock().unwrap();
+            if guard.phase.is_busy_installing() {
+                return;
+            }
+            guard.phase = UpdatePhase::Downloading {
+                downloaded: 0,
+                total: rel.windows_zip_size,
+            };
+            guard.status_override = Some(format!("正在下载 Pyn v{}…", rel.version));
+        }
+        self.status_note = format!("正在下载 Pyn v{}…", rel.version);
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        let shared = Arc::clone(&self.update_shared);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut last_notify = Instant::now();
+            let shared_dl = Arc::clone(&shared);
+            let shared_ver = Arc::clone(&shared);
+            let res = download_and_prepare_update(
+                &rel,
+                |downloaded, total| {
+                    let should_notify = downloaded == 0
+                        || (total > 0 && downloaded >= total)
+                        || last_notify.elapsed().as_millis() >= 120;
+                    if should_notify {
+                        last_notify = Instant::now();
+                        {
+                            let mut guard = shared_dl.lock().unwrap();
+                            guard.phase = UpdatePhase::Downloading { downloaded, total };
+                        }
+                        post_update_event(hwnd_raw);
+                    }
+                },
+                || {
+                    {
+                        let mut guard = shared_ver.lock().unwrap();
+                        guard.phase = UpdatePhase::Verifying;
+                        guard.status_override = Some("正在校验安装包 SHA-256…".to_owned());
+                    }
+                    post_update_event(hwnd_raw);
+                },
+            );
+            match res {
+                Ok(zip_path) => {
+                    {
+                        let mut guard = shared.lock().unwrap();
+                        guard.phase = UpdatePhase::Launching;
+                        guard.status_override = Some("正在启动安装程序…".to_owned());
+                    }
+                    post_update_event(hwnd_raw);
+                    let install_dir =
+                        resolve_install_dir(std::env::current_exe().ok().as_deref());
+                    match launch_update_installer(
+                        &zip_path,
+                        &rel.version,
+                        &install_dir,
+                        std::process::id(),
+                    ) {
+                        Ok(()) => {
+                            let mut guard = shared.lock().unwrap();
+                            guard.pending_close_window = true;
+                        }
+                        Err(err) => {
+                            let mut guard = shared.lock().unwrap();
+                            guard.phase = UpdatePhase::Error(err.clone());
+                            guard.status_override = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut guard = shared.lock().unwrap();
+                    guard.phase = UpdatePhase::Error(err.clone());
+                    guard.status_override = Some(err);
+                }
+            }
+            post_update_event(hwnd_raw);
+        });
     }
 
     fn effective_font_name(&self) -> &str {
@@ -1557,7 +1770,7 @@ unsafe fn render_settings_surface(
     }
 
     // ---------------------------------------------------------
-    // Card 3: 输入与行为 (title 504..522, card 526..828)
+    // Card 3: 输入与行为 (title 504..522, card 526..880)
     // ---------------------------------------------------------
     y = px(504);
     labels.push(PendingLabel {
@@ -1575,7 +1788,7 @@ unsafe fn render_settings_surface(
     y = px(526);
 
     let toggle_rows = [
-        ("默认中文标点（Ctrl + . 切换）", state.config.default_chinese_punct, ControlAction::ToggleDefaultPunct),
+        ("默认中文标点（Ctrl+. 切换 / Ctrl+Shift+. 强制）", state.config.default_chinese_punct, ControlAction::ToggleDefaultPunct),
         ("智能英文符号（数字/英文/空格后半角）", state.config.smart_english_punct, ControlAction::ToggleSmartEnglishPunct),
         ("_ 直接输出英文下划线", state.config.underscore_halfwidth, ControlAction::ToggleUnderscoreHalfwidth),
         ("单击 Shift 切换中英文", state.config.shift_toggle, ControlAction::ToggleShift),
@@ -1584,10 +1797,12 @@ unsafe fn render_settings_surface(
         ("切换模式时显示状态浮标", state.config.show_mode_toast, ControlAction::ToggleToast),
         ("启用本地词频自学习", state.config.learning_enabled, ControlAction::ToggleLearning),
         ("CS / AI 术语优先", state.config.cs_ai_boost, ControlAction::ToggleCsAiBoost),
+        ("自动检查 GitHub 更新", state.config.auto_check_updates, ControlAction::ToggleAutoCheckUpdates),
     ];
-    let t_row_h = px(30);
+    let t_row_h = px(29);
     let dict_row_h = px(32);
-    let card3_h = t_row_h * (toggle_rows.len() as i32) + dict_row_h;
+    let update_row_h = px(32);
+    let card3_h = t_row_h * (toggle_rows.len() as i32) + dict_row_h + update_row_h;
     draw_aa_rounded_rect(
         pixels,
         w,
@@ -1715,6 +1930,105 @@ unsafe fn render_settings_surface(
         });
     }
 
+    // Row 12 in Card 3: 软件更新
+    {
+        let ry = y + (toggle_rows.len() as i32) * t_row_h + dict_row_h;
+        fill_rect_px(pixels, w, h, card_x0 + 1, ry, card_x1 - 1, ry + 1, pal.divider);
+        let (upd_phase, upd_rel) = state.update_snapshot();
+        let upd_btn_w = px(80);
+        let upd_btn_h = px(24);
+        let upd_btn_rc = RECT {
+            left: card_x1 - row_pad_x - upd_btn_w,
+            top: ry + (update_row_h - upd_btn_h) / 2,
+            right: card_x1 - row_pad_x,
+            bottom: ry + (update_row_h + upd_btn_h) / 2,
+        };
+        let (upd_label, upd_color) = match (&upd_phase, &upd_rel) {
+            (UpdatePhase::Available, Some(rel)) => (
+                format!("发现新版本 v{}（当前 v{}）", rel.version, CURRENT_VERSION),
+                pal.status_ok,
+            ),
+            (UpdatePhase::Downloading { .. } | UpdatePhase::Verifying | UpdatePhase::Launching, _) => (
+                "正在准备更新…".to_owned(),
+                pal.text_primary,
+            ),
+            (UpdatePhase::Checking, _) => (
+                format!("正在检查 GitHub 更新…（v{}）", CURRENT_VERSION),
+                pal.text_secondary,
+            ),
+            (UpdatePhase::UpToDate, _) => (
+                format!("已是最新版本（v{}）", CURRENT_VERSION),
+                pal.text_secondary,
+            ),
+            (UpdatePhase::Error(_), _) => (
+                format!("检查更新失败（当前 v{}）", CURRENT_VERSION),
+                pal.status_warn,
+            ),
+            _ => (
+                format!("软件更新（当前 v{}）", CURRENT_VERSION),
+                pal.text_primary,
+            ),
+        };
+        labels.push(PendingLabel {
+            text: upd_label,
+            rc: RECT {
+                left: card_x0 + row_pad_x,
+                top: ry,
+                right: upd_btn_rc.left - px(12),
+                bottom: ry + update_row_h,
+            },
+            color: upd_color,
+            font: fonts.body,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        });
+
+        let has_update = upd_rel.is_some();
+        let (btn_text, btn_action) = if has_update {
+            ("立即更新", ControlAction::OpenUpdateModal)
+        } else if matches!(upd_phase, UpdatePhase::Checking) {
+            ("检查中…", ControlAction::CheckUpdatesNow)
+        } else {
+            ("检查更新", ControlAction::CheckUpdatesNow)
+        };
+        let hov_upd = state.hovered == Some(btn_action);
+        let (bg, border, fg) = if has_update {
+            (
+                if hov_upd { pal.primary_hover_bg } else { pal.primary_bg },
+                None,
+                pal.primary_fg,
+            )
+        } else {
+            (
+                if hov_upd { pal.btn_hover_bg } else { pal.btn_bg },
+                Some(pal.btn_border),
+                pal.btn_fg,
+            )
+        };
+        draw_aa_rounded_rect(
+            pixels,
+            w,
+            h,
+            upd_btn_rc.left,
+            upd_btn_rc.top,
+            upd_btn_rc.right,
+            upd_btn_rc.bottom,
+            r_ctrl,
+            bg,
+            border,
+        );
+        labels.push(PendingLabel {
+            text: btn_text.to_owned(),
+            rc: upd_btn_rc,
+            color: fg,
+            font: fonts.small,
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        state.hit_regions.push(HitRegion {
+            rect: upd_btn_rc,
+            action: btn_action,
+        });
+    }
+
     // ---------------------------------------------------------
     // Footer Status + Buttons (y = 842..874)
     // ---------------------------------------------------------
@@ -1838,6 +2152,11 @@ unsafe fn render_settings_surface(
         draw_color_picker_popover(mem_dc, pixels, w, h, scale, &pal, &fonts, accent_btn_rc, state, &px);
     }
 
+    if state.update_modal_open {
+        let _ = GdiFlush();
+        draw_update_modal(mem_dc, pixels, w, h, scale, &pal, &fonts, state, &px);
+    }
+
     SelectObject(mem_dc, old_font);
     fonts.destroy();
 }
@@ -1914,6 +2233,432 @@ fn draw_picker_thumb(pixels: &mut [u32], w: i32, h: i32, cx: f32, cy: f32, scale
     draw_aa_circle(pixels, w, h, cx, cy, 8.5 * scale, Rgb(0x26, 0x26, 0x26));
     draw_aa_circle(pixels, w, h, cx, cy, 7.5 * scale, Rgb(0xFF, 0xFF, 0xFF));
     draw_aa_circle(pixels, w, h, cx, cy, 5.5 * scale, fill);
+}
+
+fn post_update_event(hwnd_raw: isize) {
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                WM_APP_UPDATE_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    let op = to_wide_null("open");
+    let target = to_wide_null(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+fn format_release_notes_preview(body: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in body.replace("\r\n", "\n").lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .strip_prefix("- ")
+            .or_else(|| trimmed.trim_start_matches('#').trim().strip_prefix("* "))
+            .map(|s| format!("• {s}"))
+            .unwrap_or_else(|| trimmed.trim_start_matches('#').trim().to_owned());
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+        if lines.len() >= 6 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        "包含最新词库、候选排序优化与稳定性改进。".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn dim_backdrop(pixels: &mut [u32], buf_w: i32, buf_h: i32, alpha: f32) {
+    let total = (buf_w.max(0) as usize).saturating_mul(buf_h.max(0) as usize);
+    for px_val in pixels.iter_mut().take(total) {
+        *px_val = blend_over(*px_val, 0.0, 0.0, 0.0, alpha);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_update_modal(
+    mem_dc: HDC,
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    scale: f32,
+    pal: &SettingsPalette,
+    fonts: &UiFonts,
+    state: &mut AppState,
+    px: &impl Fn(i32) -> i32,
+) {
+    state.hit_regions.clear();
+    let is_light = resolve_is_light(state.config.theme);
+    dim_backdrop(pixels, w, h, if is_light { 0.34 } else { 0.56 });
+
+    let (phase, latest_opt) = state.update_snapshot();
+    let rel = latest_opt.unwrap_or(ReleaseInfo {
+        tag_name: format!("v{CURRENT_VERSION}"),
+        version: CURRENT_VERSION.to_owned(),
+        name: format!("Pyn {CURRENT_VERSION}"),
+        body: String::new(),
+        html_url: RELEASES_PAGE_URL.to_owned(),
+        windows_zip_url: None,
+        windows_zip_name: None,
+        windows_zip_size: 0,
+        sha256sums_url: None,
+    });
+
+    let modal_w = px(468);
+    let modal_h = px(326);
+    let mx0 = (w - modal_w) / 2;
+    let my0 = (h - modal_h) / 2;
+    let mx1 = mx0 + modal_w;
+    let my1 = my0 + modal_h;
+    state.update_modal_rect = RECT {
+        left: mx0,
+        top: my0,
+        right: mx1,
+        bottom: my1,
+    };
+
+    let r_card = 12.0 * scale;
+    let r_inner = 8.0 * scale;
+    let r_ctrl = 6.0 * scale;
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        mx0,
+        my0,
+        mx1,
+        my1,
+        r_card,
+        pal.card_bg,
+        Some(pal.card_border),
+    );
+
+    let pad_x = px(20);
+    let pad_top = px(18);
+    let title_rc = RECT {
+        left: mx0 + pad_x,
+        top: my0 + pad_top,
+        right: mx1 - pad_x,
+        bottom: my0 + pad_top + px(24),
+    };
+    let sub_rc = RECT {
+        left: mx0 + pad_x,
+        top: title_rc.bottom + px(2),
+        right: mx1 - pad_x,
+        bottom: title_rc.bottom + px(20),
+    };
+
+    let size_text = if rel.windows_zip_size > 0 {
+        format!(
+            " · 安装包 {:.1} MB",
+            rel.windows_zip_size as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        String::new()
+    };
+    let sub_text = format!(
+        "当前版本 v{CURRENT_VERSION} → 最新版 v{}{size_text}",
+        rel.version
+    );
+
+    let notes_x0 = mx0 + pad_x;
+    let notes_y0 = sub_rc.bottom + px(12);
+    let notes_x1 = mx1 - pad_x;
+    let notes_y1 = notes_y0 + px(142);
+    draw_aa_rounded_rect(
+        pixels,
+        w,
+        h,
+        notes_x0,
+        notes_y0,
+        notes_x1,
+        notes_y1,
+        r_inner,
+        pal.stage_bg,
+        Some(pal.card_border),
+    );
+
+    let status_y0 = notes_y1 + px(14);
+    let status_y1 = status_y0 + px(38);
+    let status_text_rc = RECT {
+        left: mx0 + pad_x,
+        top: status_y0,
+        right: mx1 - pad_x,
+        bottom: status_y0 + px(20),
+    };
+    let bar_y0 = status_y0 + px(24);
+    let bar_y1 = bar_y0 + px(8);
+
+    let status_msg: String;
+    let mut status_col = pal.text_secondary;
+    match &phase {
+        UpdatePhase::Downloading { downloaded, total } => {
+            let pct = if *total > 0 {
+                ((*downloaded as f64 / *total as f64).clamp(0.0, 1.0) * 100.0).round() as u32
+            } else {
+                0
+            };
+            let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+            if *total > 0 {
+                let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                status_msg = format!("正在下载安装包… {dl_mb:.1} / {tot_mb:.1} MB ({pct}%)");
+            } else {
+                status_msg = format!("正在下载安装包… {dl_mb:.1} MB");
+            }
+            status_col = pal.text_primary;
+            draw_aa_rounded_rect(
+                pixels,
+                w,
+                h,
+                notes_x0,
+                bar_y0,
+                notes_x1,
+                bar_y1,
+                4.0 * scale,
+                pal.seg_bg,
+                Some(pal.seg_border),
+            );
+            let frac = if *total > 0 {
+                (*downloaded as f32 / *total as f32).clamp(0.02, 1.0)
+            } else {
+                0.25
+            };
+            let fill_x1 = notes_x0 + (((notes_x1 - notes_x0) as f32) * frac).round() as i32;
+            draw_aa_rounded_rect(
+                pixels,
+                w,
+                h,
+                notes_x0,
+                bar_y0,
+                fill_x1.max(notes_x0 + px(8)),
+                bar_y1,
+                4.0 * scale,
+                pal.primary_bg,
+                None,
+            );
+        }
+        UpdatePhase::Verifying => {
+            status_msg = "正在校验安装包 SHA-256…".to_owned();
+            status_col = pal.text_primary;
+            draw_aa_rounded_rect(
+                pixels,
+                w,
+                h,
+                notes_x0,
+                bar_y0,
+                notes_x1,
+                bar_y1,
+                4.0 * scale,
+                pal.primary_bg,
+                None,
+            );
+        }
+        UpdatePhase::Launching => {
+            status_msg = "正在启动安装程序并替换输入法组件…".to_owned();
+            status_col = pal.status_ok;
+            draw_aa_rounded_rect(
+                pixels,
+                w,
+                h,
+                notes_x0,
+                bar_y0,
+                notes_x1,
+                bar_y1,
+                4.0 * scale,
+                pal.status_ok,
+                None,
+            );
+        }
+        UpdatePhase::Error(err) => {
+            status_msg = format!("更新失败：{err}");
+            status_col = pal.status_warn;
+        }
+        _ => {
+            status_msg = "点击“立即更新”将自动下载安装包并运行安装程序。".to_owned();
+        }
+    }
+
+    let busy = phase.is_busy_installing();
+    let btn_h = px(30);
+    let btn_y1 = my1 - px(18);
+    let btn_y0 = btn_y1 - btn_h;
+    let gap = px(8);
+
+    let dismiss_rc = RECT {
+        left: notes_x0,
+        top: btn_y0,
+        right: notes_x0 + px(88),
+        bottom: btn_y1,
+    };
+    let release_rc = RECT {
+        left: dismiss_rc.right + gap,
+        top: btn_y0,
+        right: dismiss_rc.right + gap + px(68),
+        bottom: btn_y1,
+    };
+    let install_rc = RECT {
+        left: notes_x1 - px(92),
+        top: btn_y0,
+        right: notes_x1,
+        bottom: btn_y1,
+    };
+    let later_rc = RECT {
+        left: install_rc.left - gap - px(64),
+        top: btn_y0,
+        right: install_rc.left - gap,
+        bottom: btn_y1,
+    };
+
+    let mut draw_modal_btn = |pixels: &mut [u32], rc: RECT, action: ControlAction, primary: bool, enabled: bool| {
+        let hov = enabled && state.hovered == Some(action);
+        let (bg, border) = if primary {
+            (
+                if !enabled {
+                    pal.seg_bg
+                } else if hov {
+                    pal.primary_hover_bg
+                } else {
+                    pal.primary_bg
+                },
+                None,
+            )
+        } else {
+            (
+                if hov { pal.btn_hover_bg } else { pal.btn_bg },
+                Some(pal.btn_border),
+            )
+        };
+        draw_aa_rounded_rect(
+            pixels,
+            w,
+            h,
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom,
+            r_ctrl,
+            bg,
+            border,
+        );
+        if enabled {
+            state.hit_regions.push(HitRegion { rect: rc, action });
+        }
+    };
+
+    if !busy {
+        draw_modal_btn(pixels, dismiss_rc, ControlAction::DismissUpdateVersion, false, true);
+        draw_modal_btn(pixels, release_rc, ControlAction::OpenReleasePage, false, true);
+        draw_modal_btn(pixels, later_rc, ControlAction::CloseUpdateModal, false, true);
+    } else {
+        draw_modal_btn(pixels, release_rc, ControlAction::OpenReleasePage, false, true);
+    }
+    let can_install = !busy && rel.windows_zip_url.is_some();
+    draw_modal_btn(pixels, install_rc, ControlAction::StartUpdateInstall, true, can_install);
+
+    let _ = GdiFlush();
+
+    SelectObject(mem_dc, fonts.title.into());
+    draw_text(
+        mem_dc,
+        &format!("发现新版本 Pyn v{}", rel.version),
+        title_rc,
+        pal.text_primary,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    SelectObject(mem_dc, fonts.small.into());
+    draw_text(
+        mem_dc,
+        &sub_text,
+        sub_rc,
+        pal.text_secondary,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    SelectObject(mem_dc, fonts.small.into());
+    let notes_text_rc = RECT {
+        left: notes_x0 + px(12),
+        top: notes_y0 + px(10),
+        right: notes_x1 - px(12),
+        bottom: notes_y1 - px(10),
+    };
+    draw_text(
+        mem_dc,
+        &format_release_notes_preview(&rel.body),
+        notes_text_rc,
+        pal.text_secondary,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    SelectObject(mem_dc, fonts.small.into());
+    draw_text(
+        mem_dc,
+        &status_msg,
+        status_text_rc,
+        status_col,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !busy {
+        draw_text(
+            mem_dc,
+            "忽略此版本",
+            dismiss_rc,
+            pal.text_secondary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text(
+            mem_dc,
+            "稍后",
+            later_rc,
+            pal.btn_fg,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+    draw_text(
+        mem_dc,
+        "发布页",
+        release_rc,
+        pal.btn_fg,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let install_label = match &phase {
+        UpdatePhase::Downloading { .. } => "下载中…",
+        UpdatePhase::Verifying => "校验中…",
+        UpdatePhase::Launching => "安装中…",
+        _ => "立即更新",
+    };
+    draw_text(
+        mem_dc,
+        install_label,
+        install_rc,
+        if can_install { pal.primary_fg } else { pal.text_muted },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let _ = status_y1;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3123,6 +3868,15 @@ unsafe fn handle_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
         .find(|r| rect_contains(r.rect, x, y))
         .map(|r| r.action);
     let Some(act) = action else {
+        if state.update_modal_open {
+            let busy = state.update_snapshot().0.is_busy_installing();
+            if !busy && !rect_contains(state.update_modal_rect, x, y) {
+                state.update_modal_open = false;
+                state.hovered = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
         if state.font_picker_open && !rect_contains(state.font_picker_rect, x, y) {
             state.font_picker_open = false;
             state.hovered = None;
@@ -3271,6 +4025,48 @@ unsafe fn handle_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
         ControlAction::ToggleCsAiBoost => {
             state.config.cs_ai_boost = !state.config.cs_ai_boost;
             state.persist_and_push();
+        }
+        ControlAction::ToggleAutoCheckUpdates => {
+            state.config.auto_check_updates = !state.config.auto_check_updates;
+            state.persist_and_push();
+        }
+        ControlAction::CheckUpdatesNow => {
+            state.start_background_check(true);
+        }
+        ControlAction::OpenUpdateModal => {
+            state.update_modal_open = true;
+            state.hovered = None;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ControlAction::CloseUpdateModal => {
+            if !state.update_snapshot().0.is_busy_installing() {
+                state.update_modal_open = false;
+                state.hovered = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        ControlAction::StartUpdateInstall => {
+            state.start_background_install();
+        }
+        ControlAction::DismissUpdateVersion => {
+            if let Some(rel) = state.update_snapshot().1 {
+                let state_path = default_update_state_path();
+                let mut st = UpdateState::load_from(&state_path);
+                st.dismissed_version = rel.version.clone();
+                let _ = st.save_atomic(&state_path);
+                state.status_note = format!("已忽略 v{} 更新提示", rel.version);
+            }
+            state.update_modal_open = false;
+            state.hovered = None;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ControlAction::OpenReleasePage => {
+            let url = state
+                .update_snapshot()
+                .1
+                .map(|r| r.html_url)
+                .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
+            open_url_in_browser(&url);
         }
         ControlAction::OpenUserDictLocation => {
             let ok = open_user_dict_location(&state.config_path);
@@ -3508,6 +4304,15 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_KEYDOWN => {
+                if state.update_modal_open {
+                    let vk = wparam.0 as u16;
+                    if vk == VK_ESCAPE.0 && !state.update_snapshot().0.is_busy_installing() {
+                        state.update_modal_open = false;
+                        state.hovered = None;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
+                }
                 if state.color_picker_open {
                     let vk = wparam.0 as u16;
                     if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
@@ -3560,6 +4365,39 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             }
+            WM_APP_UPDATE_EVENT => {
+                let (open_modal, close_win, status_override) = {
+                    let mut guard = state.update_shared.lock().unwrap();
+                    let open_m = guard.pending_open_modal;
+                    guard.pending_open_modal = false;
+                    let close_w = guard.pending_close_window;
+                    guard.pending_close_window = false;
+                    let st = guard.status_override.take();
+                    (open_m, close_w, st)
+                };
+                if let Some(note) = status_override {
+                    state.status_note = note;
+                }
+                if open_modal {
+                    state.update_modal_open = true;
+                    state.hovered = None;
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                if close_win {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_SHOW_UPDATE_PROMPT => {
+                if state.update_snapshot().1.is_some() {
+                    state.update_modal_open = true;
+                    state.hovered = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    state.start_background_check(true);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
@@ -3585,6 +4423,7 @@ fn render_offscreen_bmp_preview(
     accent_override: Option<String>,
     open_font_picker: bool,
     open_color_picker: bool,
+    open_update_modal: bool,
 ) -> Result<(), String> {
     let (mut cfg, connected) = load_initial_config();
     if let Some(t) = theme_override {
@@ -3606,6 +4445,27 @@ fn render_offscreen_bmp_preview(
     }
     if open_color_picker {
         state.open_color_picker();
+    }
+    if open_update_modal {
+        let mut guard = state.update_shared.lock().unwrap();
+        guard.phase = UpdatePhase::Available;
+        guard.latest = Some(ReleaseInfo {
+            tag_name: "v0.1.2".to_owned(),
+            version: "0.1.2".to_owned(),
+            name: "Pyn 0.1.2".to_owned(),
+            body: "## 更新内容\n- 修复单字上文后接「了 / 的」候选排序\n- 新增 GitHub 自动检查更新与一键升级提示"
+                .to_owned(),
+            html_url: RELEASES_PAGE_URL.to_owned(),
+            windows_zip_url: Some(
+                "https://github.com/epstomai/Pyn-IME/releases/download/v0.1.2/Pyn-0.1.2-windows.zip"
+                    .to_owned(),
+            ),
+            windows_zip_name: Some("Pyn-0.1.2-windows.zip".to_owned()),
+            windows_zip_size: 96_501_669,
+            sha256sums_url: None,
+        });
+        drop(guard);
+        state.update_modal_open = true;
     }
     let scale = 1.5_f32;
     let w = ((LOGICAL_W as f32) * scale).round() as i32;
@@ -3698,6 +4558,8 @@ fn main() {
     let mut accent_override: Option<String> = None;
     let mut open_font_picker = false;
     let mut open_color_picker = false;
+    let mut open_update_modal = false;
+    let mut update_prompt = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -3709,6 +4571,12 @@ fn main() {
             }
             "--open-color-picker" => {
                 open_color_picker = true;
+            }
+            "--open-update-modal" => {
+                open_update_modal = true;
+            }
+            "--update-prompt" => {
+                update_prompt = true;
             }
             "--accent" => {
                 // `--accent none` forces the monochrome default.
@@ -3754,6 +4622,7 @@ fn main() {
             accent_override,
             open_font_picker,
             open_color_picker,
+            open_update_modal,
         ) {
             eprintln!("render preview failed: {err}");
             std::process::exit(1);
@@ -3772,6 +4641,14 @@ fn main() {
                 unsafe {
                     let _ = ShowWindow(existing, SW_RESTORE);
                     let _ = SetForegroundWindow(existing);
+                    if update_prompt {
+                        let _ = PostMessageW(
+                            Some(existing),
+                            WM_APP_SHOW_UPDATE_PROMPT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }
@@ -3894,6 +4771,19 @@ fn main() {
         app_state.config.theme,
         &mut app_state.last_dark_titlebar,
     );
+
+    if update_prompt {
+        if app_state.update_snapshot().1.is_some() {
+            app_state.update_modal_open = true;
+        } else {
+            app_state.start_background_check(true);
+        }
+    } else if app_state.config.auto_check_updates {
+        let cached = UpdateState::load_from(&default_update_state_path());
+        if cached.should_auto_check(unix_now()) {
+            app_state.start_background_check(false);
+        }
+    }
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);

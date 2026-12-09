@@ -32,6 +32,8 @@ use windows_core::PCWSTR;
 const MUTEX_NAME: &str = r"Local\PynServerMutex_v1";
 const SAVE_DEBOUNCE_SECS: u64 = 10;
 const MAX_SESSIONS: usize = 64;
+const UPDATE_STARTUP_DELAY_SECS: u64 = 15;
+const UPDATE_POLL_SECS: u64 = 60;
 
 struct CliArgs {
     pipe_name: String,
@@ -725,6 +727,15 @@ fn main() {
         }),
     });
 
+    let update_thread = if ctx.pipe_name == DEFAULT_PIPE_NAME {
+        let upd_ctx = Arc::clone(&ctx);
+        Some(std::thread::spawn(move || {
+            run_background_update_loop(&upd_ctx);
+        }))
+    } else {
+        None
+    };
+
     let legacy_thread = if ctx.pipe_name == DEFAULT_PIPE_NAME {
         let legacy_ctx = Arc::clone(&ctx);
         Some(std::thread::spawn(move || {
@@ -739,6 +750,72 @@ fn main() {
     if let Some(handle) = legacy_thread {
         let _ = handle.join();
     }
+    if let Some(handle) = update_thread {
+        let _ = handle.join();
+    }
 
     maybe_flush_user_dict(&ctx, true);
+}
+
+fn sleep_until_shutdown(ctx: &ServerCtx, secs: u64) -> bool {
+    for _ in 0..secs {
+        if ctx.shutdown.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    ctx.shutdown.load(Ordering::Relaxed)
+}
+
+fn spawn_update_prompt() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let Some(dir) = exe_dir() else {
+        return;
+    };
+    let settings_exe = dir.join("ime-settings.exe");
+    if !settings_exe.is_file() {
+        return;
+    }
+    let _ = std::process::Command::new(&settings_exe)
+        .arg("--update-prompt")
+        .current_dir(&dir)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .spawn();
+}
+
+fn run_background_update_loop(ctx: &ServerCtx) {
+    if sleep_until_shutdown(ctx, UPDATE_STARTUP_DELAY_SECS) {
+        return;
+    }
+    while !ctx.shutdown.load(Ordering::Relaxed) {
+        let auto_check = ctx
+            .state
+            .lock()
+            .map(|s| s.config.auto_check_updates)
+            .unwrap_or(false);
+        if auto_check {
+            let state_path = ime_ipc::updater::default_update_state_path();
+            let state = ime_ipc::updater::UpdateState::load_from(&state_path);
+            if state.should_auto_check(ime_ipc::updater::unix_now()) {
+                if let Ok((mut new_state, true)) =
+                    ime_ipc::updater::check_for_update_and_save(&state_path)
+                {
+                    if let Some(rel) = new_state.available_update().cloned() {
+                        if rel.version != new_state.dismissed_version
+                            && rel.version != new_state.last_notified_version
+                        {
+                            new_state.last_notified_version = rel.version;
+                            let _ = new_state.save_atomic(&state_path);
+                            spawn_update_prompt();
+                        }
+                    }
+                }
+            }
+        }
+        if sleep_until_shutdown(ctx, UPDATE_POLL_SECS) {
+            break;
+        }
+    }
 }

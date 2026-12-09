@@ -66,6 +66,7 @@ struct LockedSegment {
 pub struct SessionController {
     mode: InputMode,
     chinese_punct: bool,
+    force_chinese_punct: bool,
     smart_english_punct: bool,
     underscore_halfwidth: bool,
     shift_toggle_enabled: bool,
@@ -101,6 +102,7 @@ impl SessionController {
         Self {
             mode: InputMode::Chinese,
             chinese_punct: true,
+            force_chinese_punct: false,
             smart_english_punct: true,
             underscore_halfwidth: true,
             shift_toggle_enabled: true,
@@ -198,11 +200,41 @@ impl SessionController {
 
     pub fn set_chinese_punct(&mut self, enabled: bool) {
         self.chinese_punct = enabled;
+        if !enabled {
+            self.force_chinese_punct = false;
+        }
     }
 
     pub fn toggle_chinese_punct(&mut self) -> bool {
         self.chinese_punct = !self.chinese_punct;
+        if !self.chinese_punct {
+            self.force_chinese_punct = false;
+        }
         self.chinese_punct
+    }
+
+    pub fn force_chinese_punct(&self) -> bool {
+        self.force_chinese_punct
+    }
+
+    pub fn set_force_chinese_punct(&mut self, enabled: bool) {
+        if enabled {
+            self.force_chinese_punct = true;
+            self.chinese_punct = true;
+        } else {
+            self.force_chinese_punct = false;
+        }
+    }
+
+    pub fn toggle_force_chinese_punct(&mut self) -> bool {
+        if !self.force_chinese_punct || !self.chinese_punct {
+            self.force_chinese_punct = true;
+            self.chinese_punct = true;
+            true
+        } else {
+            self.force_chinese_punct = false;
+            false
+        }
     }
 
     pub fn is_composing(&self) -> bool {
@@ -403,6 +435,7 @@ impl SessionController {
                 KeyEvent::Char('a'..='z') if !mods.shift => true,
                 KeyEvent::UpperChar('A'..='Z') if self.initial_upper_english => true,
                 KeyEvent::Char(ch) if self.chinese_punct && is_mapped_punct(ch) => true,
+                KeyEvent::RawChar('[' | ']') if self.chinese_punct => true,
                 _ => false,
             }
         } else {
@@ -414,6 +447,7 @@ impl SessionController {
         if self.is_composing()
             || self.mode != InputMode::Chinese
             || !self.chinese_punct
+            || self.force_chinese_punct
             || !self.smart_english_punct
             || mods.ctrl
             || mods.alt
@@ -424,6 +458,7 @@ impl SessionController {
         match event {
             KeyEvent::Char('_') => !self.underscore_halfwidth,
             KeyEvent::Char(ch) => matches!(ch, '.' | ':' | '^' | '<' | '>' | '\''),
+            KeyEvent::RawChar('[' | ']') => true,
             _ => false,
         }
     }
@@ -548,6 +583,24 @@ impl SessionController {
                     }
                 }
                 KeyEvent::Char(ch) if self.chinese_punct && is_mapped_punct(ch) => {
+                    let effective_prev = host_preceding_char.or(self.last_fallback_tail);
+                    if self.should_emit_halfwidth_idle_punct(ch, effective_prev) {
+                        KeyAction::Commit {
+                            text: ch.to_string(),
+                            learn_keys: None,
+                            learn_text: None,
+                        }
+                    } else if let Some(mapped) = self.map_punct(ch) {
+                        KeyAction::Commit {
+                            text: mapped.to_owned(),
+                            learn_keys: None,
+                            learn_text: None,
+                        }
+                    } else {
+                        KeyAction::PassThrough
+                    }
+                }
+                KeyEvent::RawChar(ch @ ('[' | ']')) if self.chinese_punct => {
                     let effective_prev = host_preceding_char.or(self.last_fallback_tail);
                     if self.should_emit_halfwidth_idle_punct(ch, effective_prev) {
                         KeyAction::Commit {
@@ -896,7 +949,10 @@ impl SessionController {
             }
             KeyEvent::Char(ch) if is_mapped_punct(ch) => {
                 if self.is_english_composing() {
-                    if self.smart_english_punct && matches!(ch, '_' | '.' | ':') {
+                    if !self.force_chinese_punct
+                        && self.smart_english_punct
+                        && matches!(ch, '_' | '.' | ':')
+                    {
                         if self.keys.len() < MAX_KEYS_LEN {
                             return self.append_english_connector(ch);
                         }
@@ -914,13 +970,19 @@ impl SessionController {
                     } else {
                         (None, None)
                     };
+                    let punct = if self.force_chinese_punct && self.mode == InputMode::Chinese {
+                        self.map_punct(ch).unwrap_or("").to_owned()
+                    } else {
+                        ch.to_string()
+                    };
                     return KeyAction::Commit {
-                        text: format!("{picked}{ch}"),
+                        text: format!("{picked}{punct}"),
                         learn_keys,
                         learn_text,
                     };
                 }
-                if self.underscore_halfwidth
+                if !self.force_chinese_punct
+                    && self.underscore_halfwidth
                     && self.smart_english_punct
                     && ch == '_'
                     && self.locked_segments.is_empty()
@@ -932,7 +994,8 @@ impl SessionController {
                     .choices
                     .iter()
                     .any(|c| c.consumed_len >= self.keys.len() && !c.text.is_ascii());
-                if self.smart_english_punct
+                if !self.force_chinese_punct
+                    && self.smart_english_punct
                     && matches!(ch, '.' | ':')
                     && self.locked_segments.is_empty()
                     && !has_full_chinese
@@ -952,7 +1015,9 @@ impl SessionController {
                             .cloned()
                     });
                 let picked_text = full_choice.map(|c| c.text);
-                let punct_owned = if !self.chinese_punct
+                let punct_owned = if self.force_chinese_punct {
+                    self.map_punct(ch).unwrap_or("").to_owned()
+                } else if !self.chinese_punct
                     || (ch == '_' && self.underscore_halfwidth)
                     || (picked_text.is_none()
                         && self.locked_segments.is_empty()
@@ -1193,6 +1258,9 @@ impl SessionController {
     }
 
     fn should_emit_halfwidth_idle_punct(&self, ch: char, prev: Option<char>) -> bool {
+        if self.force_chinese_punct {
+            return false;
+        }
         if ch == '_' && self.underscore_halfwidth {
             return true;
         }
@@ -1201,7 +1269,7 @@ impl SessionController {
         }
         match ch {
             '.' => prev.is_none() || prev.is_some_and(|c| is_ascii_ident_prev(c) || c.is_whitespace()),
-            ':' | '_' | '^' | '<' | '>' => prev.is_some_and(is_ascii_ident_prev),
+            ':' | '_' | '^' | '<' | '>' | '[' | ']' => prev.is_some_and(is_ascii_ident_prev),
             '\'' => prev.is_some_and(|c| c.is_ascii_alphabetic()),
             _ => false,
         }
@@ -1234,6 +1302,8 @@ impl SessionController {
             ':' => Some("："),
             '(' => Some("（"),
             ')' => Some("）"),
+            '[' => Some("【"),
+            ']' => Some("】"),
             '<' => Some("《"),
             '>' => Some("》"),
             '\\' => Some("、"),

@@ -1810,4 +1810,152 @@ mod tests {
         assert!(eng.undo());
         assert!(!eng.convert("antig", 10).contains(&"antigravity".to_owned()));
     }
+
+    #[test]
+    fn zero_context_single_syllable_ranks_by_unigram_prior() {
+        let model = Arc::new(make_toy_model());
+        let mut eng = Engine::with_model(model.clone());
+        let cfg = DecoderConfig::default();
+
+        // In toy model, `先` has higher unigram (-3.5) than `西安` (-4.0) even without <bos>->先 bigram.
+        assert_eq!(eng.convert("xian", 5).first().map(String::as_str), Some("先"));
+        let rich = decoder::decode_rich_with_user(&model, None, None, "xian", "", 5, &cfg);
+        assert_eq!(rich.items.first().map(|c| c.text.as_str()), Some("先"));
+
+        // With preceding Chinese context, single-letter abbrev still uses context (`我吃过饭` + `l` -> `了`).
+        eng.set_context(vec![ContextSegment {
+            text: "我吃过饭".into(),
+            keys: None,
+        }]);
+        assert_eq!(eng.convert("l", 5).first().map(String::as_str), Some("了"));
+    }
+
+    #[test]
+    fn regression_de_vs_deng_and_li_ranking_with_real_model() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let model_path = root.join("models").join("ime_model.bin");
+        let reranker_path = root.join("models").join("reranker.bin");
+        if !model_path.is_file() || !reranker_path.is_file() {
+            return;
+        }
+        let model = Arc::new(Model::load(&model_path).expect("load model"));
+        let reranker = Arc::new(Reranker::load(&reranker_path).expect("load reranker"));
+        let cfg = DecoderConfig::default();
+
+        let top1_plain = |ctx: &str, keys: &str| -> Option<String> {
+            decoder::decode_with_user(&model, Some(&reranker), None, keys, ctx, 5, &cfg)
+                .candidates
+                .into_iter()
+                .next()
+        };
+        let top1_rich = |ctx: &str, keys: &str| -> Option<String> {
+            decoder::decode_rich_with_user(&model, Some(&reranker), None, keys, ctx, 10, &cfg)
+                .items
+                .into_iter()
+                .next()
+                .map(|it| it.text)
+        };
+
+        for (ctx, keys, want) in [
+            ("加入频道", "d", "的"),
+            ("配置参数", "d", "的"),
+            ("系统设置", "d", "的"),
+            ("保存数据", "d", "的"),
+            ("加入", "pindaod", "频道的"),
+            ("我", "j", "就"),
+            ("我", "s", "是"),
+            ("不要混在general", "li", "里"),
+            ("", "li", "里"),
+            ("", "ge", "个"),
+            ("", "jiu", "就"),
+            ("", "liang", "两"),
+            ("老", "li", "李"),
+        ] {
+            assert_eq!(
+                top1_plain(ctx, keys).as_deref(),
+                Some(want),
+                "plain ctx={ctx:?} keys={keys:?}"
+            );
+            assert_eq!(
+                top1_rich(ctx, keys).as_deref(),
+                Some(want),
+                "rich ctx={ctx:?} keys={keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_single_char_context_le_and_de_ranking_with_real_model() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let model_path = root.join("models").join("ime_model.bin");
+        let reranker_path = root.join("models").join("reranker.bin");
+        if !model_path.is_file() || !reranker_path.is_file() {
+            return;
+        }
+        let model = Arc::new(Model::load(&model_path).expect("load model"));
+        let reranker = Arc::new(Reranker::load(&reranker_path).expect("load reranker"));
+        let cfg = DecoderConfig::default();
+
+        let top1_plain = |ctx: &str, keys: &str| -> Option<String> {
+            decoder::decode_with_user(&model, Some(&reranker), None, keys, ctx, 5, &cfg)
+                .candidates
+                .into_iter()
+                .next()
+        };
+        let top1_rich = |ctx: &str, keys: &str| -> Option<String> {
+            decoder::decode_rich_with_user(&model, Some(&reranker), None, keys, ctx, 10, &cfg)
+                .items
+                .into_iter()
+                .next()
+                .map(|it| it.text)
+        };
+
+        for (ctx, keys, want) in [
+            ("修", "l", "了"),
+            ("修", "le", "了"),
+            ("我修", "l", "了"),
+            ("把车修", "l", "了"),
+            ("刚修", "l", "了"),
+            ("修", "d", "的"),
+            ("修", "de", "的"),
+            ("正在修", "d", "的"),
+            ("刚修", "d", "的"),
+            ("改", "l", "了"),
+            ("改", "d", "的"),
+            ("关", "l", "了"),
+            ("查", "l", "了"),
+            ("把代码改", "l", "了"),
+            ("我看", "d", "的"),
+            ("刚开", "d", "的"),
+            ("他发", "d", "的"),
+            ("我学", "d", "的"),
+            ("他写", "d", "的"),
+            ("一", "g", "个"),
+            ("这", "g", "个"),
+            ("什", "m", "么"),
+            ("没", "y", "有"),
+            ("不", "s", "是"),
+            ("就", "s", "是"),
+            ("算", "l", "了"),
+            ("没", "l", "了"),
+            ("真", "d", "的"),
+            ("我们走", "b", "吧"),
+            ("你好", "m", "吗"),
+            ("快", "le", "乐"),
+            ("什", "me", "么"),
+            ("银", "hang", "行"),
+            ("银", "xing", "杏"),
+        ] {
+            assert_eq!(
+                top1_plain(ctx, keys).as_deref(),
+                Some(want),
+                "plain ctx={ctx:?} keys={keys:?}"
+            );
+            assert_eq!(
+                top1_rich(ctx, keys).as_deref(),
+                Some(want),
+                "rich ctx={ctx:?} keys={keys:?}"
+            );
+        }
+    }
 }

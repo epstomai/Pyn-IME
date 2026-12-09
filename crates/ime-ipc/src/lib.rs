@@ -6,6 +6,7 @@ pub mod english;
 pub mod pipe;
 pub mod protocol;
 pub mod session;
+pub mod updater;
 
 #[cfg(test)]
 mod tests {
@@ -661,6 +662,7 @@ mod tests {
             initial_upper_english: false,
             learning_enabled: false,
             cs_ai_boost: false,
+            auto_check_updates: true,
         };
         let norm = raw.normalized();
         assert_eq!(norm.font_family, "MiSans");
@@ -1323,5 +1325,169 @@ mod tests {
             }
         );
         assert!(!s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
+    }
+
+    #[test]
+    fn forced_chinese_punct_lock_and_idle_brackets() {
+        use crate::protocol::{WireCandidate, WireCandidateKind};
+
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Without force lock, idle `[` / `]` emit `【` / `】` after Chinese/start, halfwidth after ASCII ident.
+        assert!(s.should_consume(KeyEvent::RawChar('['), none));
+        assert!(s.needs_idle_punct_context(KeyEvent::RawChar('['), none));
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::RawChar('['), none, None),
+            KeyAction::Commit {
+                text: "【".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::RawChar(']'), none, Some('好')),
+            KeyAction::Commit {
+                text: "】".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::RawChar('['), none, Some('r')),
+            KeyAction::Commit {
+                text: "[".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::RawChar(']'), none, Some('0')),
+            KeyAction::Commit {
+                text: "]".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+
+        // 2. Switching to English punct disables idle brackets, then toggle_force_chinese_punct re-enables Chinese punct and locks it.
+        assert!(!s.toggle_chinese_punct());
+        assert!(!s.should_consume(KeyEvent::RawChar('['), none));
+        assert!(s.toggle_force_chinese_punct());
+        assert!(s.force_chinese_punct());
+        assert!(s.chinese_punct());
+        assert!(!s.needs_idle_punct_context(KeyEvent::Char('.'), none));
+
+        // 3. Forced mode bypasses smart_english_punct and underscore_halfwidth for every context.
+        for (ev, m, prev, expected) in [
+            (KeyEvent::Char('.'), none, None, "。"),
+            (KeyEvent::Char('.'), none, Some(' '), "。"),
+            (KeyEvent::Char('.'), none, Some('3'), "。"),
+            (KeyEvent::Char('.'), none, Some('a'), "。"),
+            (KeyEvent::Char('.'), none, Some('好'), "。"),
+            (KeyEvent::Char('_'), shift, Some('a'), "——"),
+            (KeyEvent::Char('_'), shift, Some('好'), "——"),
+            (KeyEvent::Char(':'), shift, Some('2'), "："),
+            (KeyEvent::Char('^'), shift, Some('2'), "……"),
+            (KeyEvent::Char('<'), shift, Some('c'), "《"),
+            (KeyEvent::Char('>'), shift, Some('T'), "》"),
+            (KeyEvent::Char('\''), none, Some('n'), "‘"),
+            (KeyEvent::Char('\''), none, Some('n'), "’"),
+            (KeyEvent::RawChar('['), none, Some('r'), "【"),
+            (KeyEvent::RawChar(']'), none, Some('0'), "】"),
+        ] {
+            assert_eq!(
+                s.handle_key_with_context(ev, m, prev),
+                KeyAction::Commit {
+                    text: expected.into(),
+                    learn_keys: None,
+                    learn_text: None,
+                },
+                "expected {expected} for {ev:?} after {prev:?}"
+            );
+        }
+
+        // 4. Forced mode while composing: lowercase `_` or non-pinyin `.` / uppercase English + punct commit full-width.
+        for ch in "users".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec![]);
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('_'), shift),
+            KeyAction::Commit {
+                text: "users——".into(),
+                learn_keys: Some("users".into()),
+                learn_text: Some("users".into()),
+            }
+        );
+
+        for ch in "config".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_rich_candidates(
+            vec![WireCandidate {
+                text: "吃哦".into(),
+                consumed_len: 2,
+                kind: WireCandidateKind::PrefixWord,
+            }],
+            Some("c'o'n'f'i'g".into()),
+            None,
+            1,
+        );
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('.'), none),
+            KeyAction::Commit {
+                text: "config。".into(),
+                learn_keys: Some("config".into()),
+                learn_text: Some("config".into()),
+            }
+        );
+
+        s.handle_key(KeyEvent::UpperChar('P'), shift);
+        s.handle_key(KeyEvent::Char('y'), none);
+        s.handle_key(KeyEvent::Char('n'), none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('.'), none),
+            KeyAction::Commit {
+                text: "Pyn。".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+
+        // 5. Composing Chinese `[` / `]` still does first/last-char selection even when forced.
+        for ch in "ceshi".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_rich_candidates(
+            vec![WireCandidate {
+                text: "测试".into(),
+                consumed_len: 5,
+                kind: WireCandidateKind::Full,
+            }],
+            Some("ce'shi".into()),
+            None,
+            2,
+        );
+        assert_eq!(
+            s.handle_key(KeyEvent::RawChar('['), none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.locked_text(), "测");
+        assert_eq!(s.keys(), "shi");
+        s.handle_key(KeyEvent::Escape, none);
+
+        // 6. Toggling force off keeps regular Chinese punct; toggling Ctrl+. off clears force lock.
+        assert!(!s.toggle_force_chinese_punct());
+        assert!(!s.force_chinese_punct());
+        assert!(s.chinese_punct());
+        assert!(s.toggle_force_chinese_punct());
+        assert!(!s.toggle_chinese_punct());
+        assert!(!s.chinese_punct());
+        assert!(!s.force_chinese_punct());
     }
 }

@@ -60,6 +60,7 @@ pub struct ImeConfig {
     pub initial_upper_english: bool,
     pub learning_enabled: bool,
     pub cs_ai_boost: bool,
+    pub auto_check_updates: bool,
 }
 
 impl Default for ImeConfig {
@@ -82,6 +83,7 @@ impl Default for ImeConfig {
             initial_upper_english: true,
             learning_enabled: true,
             cs_ai_boost: false,
+            auto_check_updates: true,
         }
     }
 }

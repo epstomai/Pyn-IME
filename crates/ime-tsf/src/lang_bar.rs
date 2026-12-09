@@ -40,6 +40,7 @@ const UPDATE_ALL_FLAGS: u32 = TF_LBI_ICON | TF_LBI_STATUS | TF_LBI_TOOLTIP | TF_
 struct LangBarInner {
     mode: InputMode,
     chinese_punct: bool,
+    force_chinese_punct: bool,
     next_cookie: u32,
     sinks: Vec<(u32, ITfLangBarItemSink)>,
     on_click_toggle: Option<Box<dyn Fn()>>,
@@ -56,6 +57,7 @@ impl LangBarModeButton {
         clsid: GUID,
         mode: InputMode,
         chinese_punct: bool,
+        force_chinese_punct: bool,
         on_click_toggle: Box<dyn Fn()>,
     ) -> Self {
         dll_add_ref();
@@ -64,6 +66,7 @@ impl LangBarModeButton {
             inner: RefCell::new(LangBarInner {
                 mode,
                 chinese_punct,
+                force_chinese_punct,
                 next_cookie: 1,
                 sinks: Vec::new(),
                 on_click_toggle: Some(on_click_toggle),
@@ -71,11 +74,12 @@ impl LangBarModeButton {
         }
     }
 
-    pub fn update_state(&self, mode: InputMode, chinese_punct: bool) {
+    pub fn update_state(&self, mode: InputMode, chinese_punct: bool, force_chinese_punct: bool) {
         let sinks = {
             let mut st = self.inner.borrow_mut();
             st.mode = mode;
             st.chinese_punct = chinese_punct;
+            st.force_chinese_punct = force_chinese_punct;
             st.sinks.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>()
         };
         for sink in sinks {
@@ -127,10 +131,11 @@ impl ITfLangBarItem_Impl for LangBarModeButton_Impl {
 
     fn GetTooltipString(&self) -> Result<BSTR> {
         let st = self.inner.borrow();
-        let tip = match (st.mode, st.chinese_punct) {
-            (InputMode::Chinese, true) => "Pyn 拼音 · 中文（中文标点）",
-            (InputMode::Chinese, false) => "Pyn 拼音 · 中文（英文标点）",
-            (InputMode::English, _) => "Pyn 拼音 · 英文",
+        let tip = match (st.mode, st.chinese_punct, st.force_chinese_punct) {
+            (InputMode::Chinese, true, true) => "Pyn 拼音 · 中文（强制中文标点）",
+            (InputMode::Chinese, true, false) => "Pyn 拼音 · 中文（中文标点）",
+            (InputMode::Chinese, false, _) => "Pyn 拼音 · 中文（英文标点）",
+            (InputMode::English, _, _) => "Pyn 拼音 · 英文",
         };
         Ok(BSTR::from(tip))
     }
@@ -414,6 +419,7 @@ mod tests {
             clsid,
             InputMode::Chinese,
             true,
+            false,
             Box::new(move || clicks_cb.set(clicks_cb.get() + 1)),
         ));
 
@@ -456,9 +462,15 @@ mod tests {
             }
         }
 
-        // Update state -> sink notified, GetText & GetIcon reflect English.
-        btn.update_state(InputMode::English, true);
+        // Update state -> sink notified, GetText & GetIcon reflect forced Chinese punct and English.
+        btn.update_state(InputMode::Chinese, true, true);
         assert_eq!(updates.get(), 1);
+        assert!(unsafe { item.GetTooltipString().unwrap() }
+            .to_string()
+            .contains("强制中文标点"));
+
+        btn.update_state(InputMode::English, true, false);
+        assert_eq!(updates.get(), 2);
         assert_eq!(unsafe { button.GetText().unwrap() }.to_string(), "英");
         let hicon = unsafe { button.GetIcon().unwrap() };
         assert!(!hicon.is_invalid());

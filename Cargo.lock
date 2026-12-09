@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ime-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "ime-ipc",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "ime-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "serde",
@@ -52,11 +52,11 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ime-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "ime-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "ime-ipc",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "ime-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-ipc",
  "windows",
@@ -86,14 +86,14 @@ dependencies = [
 
 [[package]]
 name = "ime-train"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
 ]
 
 [[package]]
 name = "ime-tsf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-ipc",
  "windows",

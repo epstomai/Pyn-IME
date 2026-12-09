@@ -15,6 +15,7 @@ pub const GUID_PYN_PROFILE: GUID = GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b12_6c5
 pub const GUID_DISPLAY_ATTR_INPUT: GUID = GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b12_6c5f8a3d0103);
 pub const GUID_PRESERVED_KEY_SHIFT: GUID = GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b12_6c5f8a3d0104);
 pub const GUID_PRESERVED_KEY_PUNCT: GUID = GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b12_6c5f8a3d0105);
+pub const GUID_PRESERVED_KEY_FORCE_PUNCT: GUID = GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b12_6c5f8a3d0106);
 
 pub const LANGID_ZH_CN: u16 = 0x0804;
 pub const TIP_DISPLAY_NAME: &str = "Pyn 拼音";
@@ -27,6 +28,7 @@ pub struct TipGuids {
     pub display_attr_input: GUID,
     pub preserved_key_shift: GUID,
     pub preserved_key_punct: GUID,
+    pub preserved_key_force_punct: GUID,
 }
 
 pub fn parse_generation_from_filename(stem: &str) -> u16 {
@@ -52,6 +54,7 @@ pub fn guids_for_generation(generation: u16) -> TipGuids {
             display_attr_input: GUID_DISPLAY_ATTR_INPUT,
             preserved_key_shift: GUID_PRESERVED_KEY_SHIFT,
             preserved_key_punct: GUID_PRESERVED_KEY_PUNCT,
+            preserved_key_force_punct: GUID_PRESERVED_KEY_FORCE_PUNCT,
         };
     }
     let gen_bits = generation as u128;
@@ -62,6 +65,7 @@ pub fn guids_for_generation(generation: u16) -> TipGuids {
         display_attr_input: GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b22_6c5f8a3d0000 | gen_bits),
         preserved_key_shift: GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b23_6c5f8a3d0000 | gen_bits),
         preserved_key_punct: GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b24_6c5f8a3d0000 | gen_bits),
+        preserved_key_force_punct: GUID::from_u128(0xa94e2c1b_7d3f_4e8a_9b25_6c5f8a3d0000 | gen_bits),
     }
 }
 
@@ -134,6 +138,7 @@ mod tests {
                 g.display_attr_input,
                 g.preserved_key_shift,
                 g.preserved_key_punct,
+                g.preserved_key_force_punct,
             ] {
                 assert!(seen.insert(guid_to_braced_string(&guid)));
             }

@@ -35,7 +35,7 @@ use windows::Win32::UI::TextServices::{
     TfLayoutCode, TF_LC_DESTROY,
     TF_CONVERSIONMODE_NATIVE, TF_CONVERSIONMODE_SYMBOL, TF_ES_ASYNCDONTCARE, TF_ES_READ,
     TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_CONTROL, TF_MOD_ON_KEYUP,
-    TF_PRESERVEDKEY,
+    TF_MOD_SHIFT, TF_PRESERVEDKEY,
 };
 use windows_core::{implement, BOOL, ComObject, Error, GUID, IUnknownImpl, Interface, Ref, Result};
 
@@ -59,6 +59,17 @@ const PRESERVED_KEY_PUNCT: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
     uVKey: VK_OEM_PERIOD.0 as u32,
     uModifiers: TF_MOD_CONTROL,
 };
+
+const PRESERVED_KEY_FORCE_PUNCT: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
+    uVKey: VK_OEM_PERIOD.0 as u32,
+    uModifiers: TF_MOD_CONTROL | TF_MOD_SHIFT,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PunctHotkey {
+    Toggle,
+    ForceChinese,
+}
 
 fn request_edit_session_failed(res: &Result<windows_core::HRESULT>) -> bool {
     match res {
@@ -123,6 +134,7 @@ struct TextServiceState {
     last_config_poll: Option<Instant>,
     session: SessionController,
     last_test_key: Option<(usize, KeyEvent, KeyModifiers)>,
+    last_preserved_punct: Option<(PunctHotkey, Instant)>,
     pipe: Option<NamedPipeClient>,
     last_spawn_attempt: Option<Instant>,
     last_context_text: String,
@@ -162,6 +174,7 @@ impl TextServiceState {
             last_config_poll: None,
             session,
             last_test_key: None,
+            last_preserved_punct: None,
             pipe: None,
             last_spawn_attempt: None,
             last_context_text: String::new(),
@@ -212,6 +225,20 @@ impl TextServiceState {
             }
         }
         false
+    }
+
+    fn note_preserved_punct(&mut self, kind: PunctHotkey) {
+        self.last_preserved_punct = Some((kind, Instant::now()));
+    }
+
+    fn consume_recent_preserved_punct(&mut self, kind: PunctHotkey) -> bool {
+        let matched = self
+            .last_preserved_punct
+            .is_some_and(|(prev, at)| prev == kind && at.elapsed() < Duration::from_millis(120));
+        if matched {
+            self.last_preserved_punct = None;
+        }
+        matched
     }
 
     fn hide_candidate_window(&self) {
@@ -279,6 +306,8 @@ impl TextServiceState {
         }
         let mode_label = if self.session.is_english_composing() {
             "英"
+        } else if self.session.force_chinese_punct() {
+            "中。"
         } else if self.session.chinese_punct() {
             "中"
         } else {
@@ -336,6 +365,7 @@ impl TextService {
             let mut st = self.inner.borrow_mut();
             st.session.on_focus_change();
             st.last_test_key = None;
+            st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
             st.hide_candidate_window();
             st.candidate_wnd = None;
@@ -371,6 +401,10 @@ impl TextService {
                 unsafe {
                     let _ = km.UnpreserveKey(&g.preserved_key_shift, &PRESERVED_KEY_SHIFT);
                     let _ = km.UnpreserveKey(&g.preserved_key_punct, &PRESERVED_KEY_PUNCT);
+                    let _ = km.UnpreserveKey(
+                        &g.preserved_key_force_punct,
+                        &PRESERVED_KEY_FORCE_PUNCT,
+                    );
                     let _ = km.UnadviseKeyEventSink(tid);
                 }
             }
@@ -440,6 +474,20 @@ impl TextService {
             self.inner.borrow_mut().render_candidates();
         } else {
             self.show_toast_label(pic, if chinese_punct { "，。" } else { ",." });
+        }
+    }
+
+    fn toggle_force_chinese_punct_mode(&self, pic: Option<&ITfContext>) {
+        let (forced, is_composing) = {
+            let mut st = self.inner.borrow_mut();
+            let forced = st.session.toggle_force_chinese_punct();
+            (forced, st.session.is_composing())
+        };
+        self.sync_mode_compartment();
+        if is_composing {
+            self.inner.borrow_mut().render_candidates();
+        } else {
+            self.show_toast_label(pic, if forced { "全，。" } else { "，。" });
         }
     }
 
@@ -559,6 +607,8 @@ impl TextService_Impl {
         let g = active_guids();
         let shift_desc: Vec<u16> = "Toggle Chinese/English".encode_utf16().collect();
         let punct_desc: Vec<u16> = "Toggle Chinese/English Punctuation".encode_utf16().collect();
+        let force_punct_desc: Vec<u16> =
+            "Toggle Forced Chinese Punctuation".encode_utf16().collect();
         let _ = unsafe {
             keystroke_mgr.PreserveKey(
                 tid,
@@ -573,6 +623,14 @@ impl TextService_Impl {
                 &g.preserved_key_punct,
                 &PRESERVED_KEY_PUNCT,
                 &punct_desc,
+            )
+        };
+        let _ = unsafe {
+            keystroke_mgr.PreserveKey(
+                tid,
+                &g.preserved_key_force_punct,
+                &PRESERVED_KEY_FORCE_PUNCT,
+                &force_punct_desc,
             )
         };
 
@@ -591,15 +649,20 @@ impl TextService_Impl {
 
         let mut lb_hr: Option<u32> = None;
         if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (init_mode, init_punct) = {
+            let (init_mode, init_punct, init_force_punct) = {
                 let st = self.inner.borrow();
-                (st.session.mode(), st.session.chinese_punct())
+                (
+                    st.session.mode(),
+                    st.session.chinese_punct(),
+                    st.session.force_chinese_punct(),
+                )
             };
             let weak_inner: Weak<RefCell<TextServiceState>> = Rc::downgrade(&self.inner);
             let btn = ComObject::new(LangBarModeButton::new(
                 g.clsid,
                 init_mode,
                 init_punct,
+                init_force_punct,
                 Box::new(move || {
                     if let Some(inner_rc) = weak_inner.upgrade() {
                         toggle_mode_from_lang_bar(&inner_rc);
@@ -1063,6 +1126,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             let mode = st.session.mode();
             st.session.on_focus_change();
             st.last_test_key = None;
+            st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
             st.hide_candidate_window();
             drop(st);
@@ -1131,6 +1195,22 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             tsf_log!(
                 "key",
                 "OnTestKeyDown vk=0x{:02x} mode={:?} composing=false eaten=true (ctrl_dot)",
+                vk,
+                mode
+            );
+            return Ok(BOOL(1));
+        }
+
+        if vk == VK_OEM_PERIOD.0 && mods.ctrl && mods.shift && !mods.alt && !mods.win {
+            let mode = {
+                let mut st = self.inner.borrow_mut();
+                st.last_test_key = Some((wparam.0, ev, mods));
+                st.session.note_test_key_with_repeat(ev, mods, is_repeat);
+                st.session.mode()
+            };
+            tsf_log!(
+                "key",
+                "OnTestKeyDown vk=0x{:02x} mode={:?} composing=false eaten=true (ctrl_shift_dot)",
                 vk,
                 mode
             );
@@ -1217,9 +1297,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         &self,
         pic: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
-        _lparam: windows::Win32::Foundation::LPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
         let vk = (wparam.0 & 0xFF) as u16;
+        let is_repeat = ((lparam.0 as u32) & 0x4000_0000) != 0;
         let tm_opt = self.inner.borrow().thread_mgr.clone();
         let disabled_info = inspect_context_disabled(tm_opt.as_ref(), pic.as_ref());
         if disabled_info.any_disabled() {
@@ -1250,11 +1331,36 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             }
         };
         if vk == VK_OEM_PERIOD.0 && mods.ctrl && !mods.alt && !mods.shift && !mods.win {
-            self.toggle_punctuation_mode(Some(context));
+            let skip = is_repeat
+                || self
+                    .inner
+                    .borrow_mut()
+                    .consume_recent_preserved_punct(PunctHotkey::Toggle);
+            if !skip {
+                self.toggle_punctuation_mode(Some(context));
+            }
             tsf_log!(
                 "key",
-                "OnKeyDown vk=0x{:02x} action=TogglePunct eaten=true applied=true",
-                vk
+                "OnKeyDown vk=0x{:02x} action=TogglePunct eaten=true applied={}",
+                vk,
+                !skip
+            );
+            return Ok(BOOL(1));
+        }
+        if vk == VK_OEM_PERIOD.0 && mods.ctrl && mods.shift && !mods.alt && !mods.win {
+            let skip = {
+                let mut st = self.inner.borrow_mut();
+                st.session.note_test_key_with_repeat(ev, mods, is_repeat);
+                is_repeat || st.consume_recent_preserved_punct(PunctHotkey::ForceChinese)
+            };
+            if !skip {
+                self.toggle_force_chinese_punct_mode(Some(context));
+            }
+            tsf_log!(
+                "key",
+                "OnKeyDown vk=0x{:02x} action=ToggleForceChinesePunct eaten=true applied={}",
+                vk,
+                !skip
             );
             return Ok(BOOL(1));
         }
@@ -1324,7 +1430,25 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 Ok(BOOL(0))
             }
         } else if guid == g.preserved_key_punct {
+            self.inner
+                .borrow_mut()
+                .note_preserved_punct(PunctHotkey::Toggle);
             self.toggle_punctuation_mode(pic.as_ref());
+            Ok(BOOL(1))
+        } else if guid == g.preserved_key_force_punct {
+            {
+                let mut st = self.inner.borrow_mut();
+                st.note_preserved_punct(PunctHotkey::ForceChinese);
+                st.session.note_test_key(
+                    KeyEvent::Other,
+                    KeyModifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            self.toggle_force_chinese_punct_mode(pic.as_ref());
             Ok(BOOL(1))
         } else {
             Ok(BOOL(0))
@@ -1357,6 +1481,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             let mut st = self.inner.borrow_mut();
             st.session.on_focus_change();
             st.last_test_key = None;
+            st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
             st.last_caret_rect = None;
             st.hide_candidate_window();
@@ -1508,35 +1633,29 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                     return Ok(());
                 }
                 if let Some(val) = val_opt {
-                    let new_mode = if (val & (TF_CONVERSIONMODE_NATIVE as i32)) != 0 {
-                        InputMode::Chinese
-                    } else {
-                        InputMode::English
-                    };
-                    let (btn_opt, old_mode, final_mode, final_punct) = {
+                    let (btn_opt, old_mode, final_mode, final_punct, final_force_punct) = {
                         let mut st = self.inner.borrow_mut();
-                        let old_mode = st.session.mode();
-                        if old_mode == InputMode::Chinese && new_mode == InputMode::Chinese {
-                            st.session
-                                .set_chinese_punct((val & (TF_CONVERSIONMODE_SYMBOL as i32)) != 0);
-                        }
-                        st.session.set_mode(new_mode);
+                        let (old_mode, final_mode, final_punct, final_force_punct) =
+                            apply_external_conversion_mode(&mut st.session, val);
                         (
                             st.lang_bar_btn.clone(),
                             old_mode,
-                            st.session.mode(),
-                            st.session.chinese_punct(),
+                            final_mode,
+                            final_punct,
+                            final_force_punct,
                         )
                     };
                     if let Some(btn) = btn_opt {
-                        btn.update_state(final_mode, final_punct);
+                        btn.update_state(final_mode, final_punct, final_force_punct);
                     }
                     tsf_log!(
                         "compartment",
-                        "OnChange CONVERSION focused_disabled=false val=0x{:x} mode={:?}->{:?}",
+                        "OnChange CONVERSION focused_disabled=false val=0x{:x} mode={:?}->{:?} punct={} force_punct={}",
                         val as u32,
                         old_mode,
-                        final_mode
+                        final_mode,
+                        final_punct,
+                        final_force_punct
                     );
                 } else {
                     tsf_log!(
@@ -1550,8 +1669,27 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
     }
 }
 
+fn apply_external_conversion_mode(
+    session: &mut SessionController,
+    val: i32,
+) -> (InputMode, InputMode, bool, bool) {
+    let old_mode = session.mode();
+    let new_mode = if (val & (TF_CONVERSIONMODE_NATIVE as i32)) != 0 {
+        InputMode::Chinese
+    } else {
+        InputMode::English
+    };
+    session.set_mode(new_mode);
+    (
+        old_mode,
+        session.mode(),
+        session.chinese_punct(),
+        session.force_chinese_punct(),
+    )
+}
+
 fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
-    let (tm_opt, tid, mode, chinese_punct, btn_opt) = {
+    let (tm_opt, tid, mode, chinese_punct, force_chinese_punct, btn_opt) = {
         let mut st = inner.borrow_mut();
         if st.syncing_compartment {
             return;
@@ -1562,6 +1700,7 @@ fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
             st.tid,
             st.session.mode(),
             st.session.chinese_punct(),
+            st.session.force_chinese_punct(),
             st.lang_bar_btn.clone(),
         )
     };
@@ -1582,7 +1721,7 @@ fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
         );
     }
     if let Some(btn) = btn_opt {
-        btn.update_state(mode, chinese_punct);
+        btn.update_state(mode, chinese_punct, force_chinese_punct);
     }
     inner.borrow_mut().syncing_compartment = false;
 }
@@ -1877,6 +2016,47 @@ mod tests {
             assert!(!imp.inner.borrow().session.chinese_punct());
             assert!(key_sink.OnPreservedKey(None, &g.preserved_key_punct).unwrap().as_bool());
             assert!(imp.inner.borrow().session.chinese_punct());
+
+            // 3b. OnPreservedKey(Ctrl+Shift+.) toggles forced Chinese punctuation (even from English punct)
+            // and marks Shift combo used so releasing Shift afterward does NOT toggle English mode.
+            assert!(key_sink.OnPreservedKey(None, &g.preserved_key_punct).unwrap().as_bool());
+            assert!(!imp.inner.borrow().session.chinese_punct());
+            assert!(key_sink.OnPreservedKey(None, &g.preserved_key_force_punct).unwrap().as_bool());
+            assert!(imp.inner.borrow().session.chinese_punct());
+            assert!(imp.inner.borrow().session.force_chinese_punct());
+            assert!(!key_sink.OnPreservedKey(None, &g.preserved_key_shift).unwrap().as_bool());
+            assert_eq!(imp.inner.borrow().session.mode(), InputMode::Chinese);
+
+            // Second OnPreservedKey(Ctrl+Shift+.) turns off force lock while keeping regular Chinese punct.
+            assert!(key_sink.OnPreservedKey(None, &g.preserved_key_force_punct).unwrap().as_bool());
+            assert!(imp.inner.borrow().session.chinese_punct());
+            assert!(!imp.inner.borrow().session.force_chinese_punct());
+
+            // 3c. Deduplication prevents OnKeyDown from double-toggling right after OnPreservedKey,
+            // and external compartment updates without TF_CONVERSIONMODE_SYMBOL never clobber chinese_punct.
+            {
+                let mut st = imp.inner.borrow_mut();
+                st.note_preserved_punct(PunctHotkey::Toggle);
+                assert!(st.consume_recent_preserved_punct(PunctHotkey::Toggle));
+                assert!(!st.consume_recent_preserved_punct(PunctHotkey::Toggle));
+
+                st.session.set_force_chinese_punct(true);
+                let (_old, new_mode, punct, forced) = apply_external_conversion_mode(
+                    &mut st.session,
+                    TF_CONVERSIONMODE_NATIVE as i32,
+                );
+                assert_eq!(new_mode, InputMode::Chinese);
+                assert!(punct);
+                assert!(forced);
+
+                let (_old, en_mode, punct_after_en, forced_after_en) =
+                    apply_external_conversion_mode(&mut st.session, 0);
+                assert_eq!(en_mode, InputMode::English);
+                assert!(punct_after_en);
+                assert!(forced_after_en);
+                st.session.set_mode(InputMode::Chinese);
+                st.session.set_force_chinese_punct(false);
+            }
 
             // 4. Fallback: OnTestKeyDown(VK_SHIFT) -> OnKeyUp(VK_SHIFT) without OnPreservedKey/OnTestKeyUp.
             let _ = key_sink.OnTestKeyDown(None, wp_shift, lp0);

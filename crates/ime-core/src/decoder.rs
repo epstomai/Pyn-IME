@@ -11,6 +11,12 @@ use crate::pinyin::{
 use crate::reranker::Reranker;
 use crate::user_dict::{ActiveKeyMatch, UserMemory};
 
+const SINGLE_ABBREV_EOS_SCALE: f32 = 0.28;
+const SINGLE_EXACT_EOS_SCALE: f32 = 0.58;
+const SINGLE_ABBREV_JOIN_PENALTY: f32 = 2.5;
+const SINGLE_ABBREV_UNIGRAM_WEIGHT: f32 = 0.55;
+const MULTI_ABBREV_NEURAL_EOS_SCALE: f32 = 0.41;
+
 #[derive(Debug, Clone, Copy)]
 pub struct DecoderConfig {
     pub beam_width: usize,
@@ -288,6 +294,33 @@ pub fn decode_with_user(
     }
 
     let (spans_to, oov_pool) = collect_spans(model, &dag, active_user, cfg);
+    if let Some(full_syl) = dag.edges_from[0].iter().find_map(|e| {
+        if e.end == dag.len {
+            if let DagEdgeKind::Exact(syl) = e.kind {
+                return Some(syl);
+            }
+        }
+        None
+    }) {
+        let mut outcome = decode_full_single_syllable_with_lex_words(
+            model,
+            reranker,
+            &dag,
+            &ctx,
+            context_text,
+            eff_eos,
+            full_syl,
+            &spans_to[dag.len],
+            &oov_pool,
+            active_user,
+            limit,
+            cfg,
+        );
+        apply_staged_oov_for_dag(&dag, active_user, limit, &mut outcome);
+        inject_learned_english_plain(active_user, keys, limit, &mut outcome.candidates);
+        return outcome;
+    }
+
     let beam_res = run_beam_search(model, &dag, &ctx, active_user, &spans_to, &oov_pool, cfg);
     let finals = &beam_res.beams[dag.len];
     if finals.is_empty() {
@@ -302,7 +335,12 @@ pub fn decode_with_user(
         eff_eos,
         &mut rev_buf,
     );
-    let mut outcome = finalize_candidates(reranker, context_text, scored, limit, cfg);
+    let eff_neural_eos = if dag.exact_only {
+        cfg.neural_eos_weight
+    } else {
+        cfg.neural_eos_weight * MULTI_ABBREV_NEURAL_EOS_SCALE
+    };
+    let mut outcome = finalize_candidates(reranker, context_text, scored, limit, eff_neural_eos, cfg);
     apply_staged_oov_for_dag(&dag, active_user, limit, &mut outcome);
     inject_learned_english_plain(active_user, keys, limit, &mut outcome.candidates);
     outcome
@@ -522,7 +560,19 @@ pub fn decode_rich_with_user(
             &mut rev_buf,
         );
         let full_want = limit.min(10).max(3);
-        let mut full_outcome = finalize_candidates(reranker, context_text, scored, full_want, cfg);
+        let eff_neural_eos = if dag.exact_only {
+            cfg.neural_eos_weight
+        } else {
+            cfg.neural_eos_weight * MULTI_ABBREV_NEURAL_EOS_SCALE
+        };
+        let mut full_outcome = finalize_candidates(
+            reranker,
+            context_text,
+            scored,
+            full_want,
+            eff_neural_eos,
+            cfg,
+        );
         let _had_staged = apply_staged_oov_for_dag(&dag, active_user, full_want, &mut full_outcome);
         base_top1 = full_outcome.base_top1;
 
@@ -1497,6 +1547,8 @@ fn decode_full_single_syllable_with_lex_words(
     let entries = pack_exact(&[full_syl])
         .map(|k| model.exact.lookup(k))
         .unwrap_or(&[]);
+    let unit_eos = eff_eos * SINGLE_EXACT_EOS_SCALE;
+    let unit_neural_eos = cfg.neural_eos_weight * SINGLE_EXACT_EOS_SCALE;
     let mut one = [0; 6];
     one[0] = full_syl;
     let pron = SpanPron::Exact { len: 1, syls: one };
@@ -1508,31 +1560,41 @@ fn decode_full_single_syllable_with_lex_words(
         if word.is_empty() {
             continue;
         }
-        let mut best_lm = model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
-            + eff_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID);
+        let mut best_lm = if !ctx.has_context {
+            model
+                .unigram_logp
+                .get(entry.word_id as usize)
+                .copied()
+                .unwrap_or(-20.0)
+        } else {
+            model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
+                + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
+        };
         let mut best_ac = cfg.reading_weight * entry.reading_logp;
         let mut best_total = best_lm + best_ac;
 
-        for tail in &ctx.tail_joins {
-            if tail.tail_chars + 1 > 6 {
-                continue;
-            }
-            joined_buf.clear();
-            joined_buf.push_str(&tail.tail_text);
-            joined_buf.push_str(word);
-            if let Some(joined_id) = model.word_id(&joined_buf) {
-                if let Some(joined_rp) =
-                    model.match_joined_reading(joined_id, tail.tail_chars, &pron)
-                {
-                    let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
-                        - tail.tail_lm_score)
-                        + eff_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
-                    let joined_ac = cfg.reading_weight * joined_rp;
-                    let joined_total = joined_lm + joined_ac;
-                    if joined_total > best_total {
-                        best_total = joined_total;
-                        best_lm = joined_lm;
-                        best_ac = joined_ac;
+        if ctx.has_context {
+            for tail in &ctx.tail_joins {
+                if tail.tail_chars + 1 > 6 {
+                    continue;
+                }
+                joined_buf.clear();
+                joined_buf.push_str(&tail.tail_text);
+                joined_buf.push_str(word);
+                if let Some(joined_id) = model.word_id(&joined_buf) {
+                    if let Some(joined_rp) =
+                        model.match_joined_reading(joined_id, tail.tail_chars, &pron)
+                    {
+                        let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
+                            - tail.tail_lm_score)
+                            + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
+                        let joined_ac = cfg.reading_weight * joined_rp;
+                        let joined_total = joined_lm + joined_ac;
+                        if joined_total > best_total {
+                            best_total = joined_total;
+                            best_lm = joined_lm;
+                            best_ac = joined_ac;
+                        }
                     }
                 }
             }
@@ -1558,10 +1620,18 @@ fn decode_full_single_syllable_with_lex_words(
                 if word.chars().count() < 2 {
                     continue;
                 }
-                let lm = model.trigram_logp(ctx.h1, ctx.h2, wid)
-                    + eff_eos * model.trigram_logp(ctx.h2, wid, EOS_ID);
+                let lm = if !ctx.has_context {
+                    model.unigram_logp.get(wid as usize).copied().unwrap_or(-20.0)
+                } else {
+                    model.trigram_logp(ctx.h1, ctx.h2, wid)
+                        + unit_eos * model.trigram_logp(ctx.h2, wid, EOS_ID)
+                };
                 let ac = cfg.reading_weight * sp.reading_logp + sp.domain_boost - cfg.word_penalty;
-                let bg_boost = active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word));
+                let bg_boost = if ctx.has_context {
+                    active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word))
+                } else {
+                    0.0
+                };
                 scored.push(ScoredCandidate {
                     text: word.to_owned(),
                     lm_score: lm,
@@ -1572,9 +1642,17 @@ fn decode_full_single_syllable_with_lex_words(
             }
             SpanWord::UserOov(idx) => {
                 let word = &oov_pool[idx];
-                let lm = model.oov_transition_logp(ctx.h2);
+                let lm = if !ctx.has_context {
+                    model.user_oov_unigram_logp()
+                } else {
+                    model.oov_transition_logp(ctx.h2)
+                };
                 let ac = -cfg.word_penalty;
-                let bg_boost = active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word));
+                let bg_boost = if ctx.has_context {
+                    active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word))
+                } else {
+                    0.0
+                };
                 scored.push(ScoredCandidate {
                     text: word.clone(),
                     lm_score: lm,
@@ -1586,7 +1664,8 @@ fn decode_full_single_syllable_with_lex_words(
         }
     }
 
-    finalize_candidates(reranker, context_text, scored, limit, cfg)
+    let rr = if ctx.has_context { reranker } else { None };
+    finalize_candidates(rr, context_text, scored, limit, unit_neural_eos, cfg)
 }
 
 fn extract_best_syllable_bounds(
@@ -1842,11 +1921,33 @@ fn try_decode_single_unit(
         return Some(DecodeOutcome::default());
     }
 
-    // Without preceding Chinese context, rank single-letter initial shorthands (`d` -> `的`,
-    // `l` -> `了`, `j` -> `就`, `g` -> `个`, etc.) by unigram prior + reading probability
-    // instead of `<bos> X <eos>` standalone-sentence probability (which favors `对`/`来`/`据`).
-    let nocontext_single_abbrev =
-        !ctx.has_context && matches!(edges[0].kind, DagEdgeKind::Abbrev(_));
+    // Without preceding Chinese context, rank single units (both single-letter shorthands like
+    // `d` -> `的` and standalone single syllables like `li` -> `里`, `ge` -> `个`) by unigram prior
+    // + reading probability instead of `<bos> X <eos>` standalone-sentence probability (which favors
+    // surnames/sentence-ending words like `李`/`哥`/`对`/`酒`).
+    let nocontext_single_unit = !ctx.has_context;
+    let is_single_abbrev = matches!(edges[0].kind, DagEdgeKind::Abbrev(_));
+    let (unit_eos, unit_neural_eos) = if is_single_abbrev {
+        (
+            eff_eos * SINGLE_ABBREV_EOS_SCALE,
+            cfg.neural_eos_weight * SINGLE_ABBREV_EOS_SCALE,
+        )
+    } else {
+        (
+            eff_eos * SINGLE_EXACT_EOS_SCALE,
+            cfg.neural_eos_weight * SINGLE_EXACT_EOS_SCALE,
+        )
+    };
+    let abbrev_prior_weight = if !nocontext_single_unit && is_single_abbrev {
+        SINGLE_ABBREV_UNIGRAM_WEIGHT
+    } else {
+        0.0
+    };
+    let join_penalty = if is_single_abbrev {
+        SINGLE_ABBREV_JOIN_PENALTY
+    } else {
+        0.0
+    };
 
     let mut joined_buf = String::with_capacity(24);
     let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(entries.len());
@@ -1855,7 +1956,17 @@ fn try_decode_single_unit(
         if word.is_empty() {
             continue;
         }
-        let mut best_lm = if nocontext_single_abbrev {
+        let abbrev_prior = if abbrev_prior_weight > 0.0 {
+            abbrev_prior_weight
+                * model
+                    .unigram_logp
+                    .get(entry.word_id as usize)
+                    .copied()
+                    .unwrap_or(-20.0)
+        } else {
+            0.0
+        };
+        let mut best_lm = if nocontext_single_unit {
             model
                 .unigram_logp
                 .get(entry.word_id as usize)
@@ -1863,30 +1974,34 @@ fn try_decode_single_unit(
                 .unwrap_or(-20.0)
         } else {
             model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
-                + eff_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
+                + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
         };
-        let mut best_ac = cfg.reading_weight * entry.reading_logp;
+        let mut best_ac = cfg.reading_weight * entry.reading_logp + abbrev_prior;
         let mut best_total = best_lm + best_ac;
 
-        for tail in &ctx.tail_joins {
-            if tail.tail_chars + 1 > 6 {
-                continue;
-            }
-            joined_buf.clear();
-            joined_buf.push_str(&tail.tail_text);
-            joined_buf.push_str(word);
-            if let Some(joined_id) = model.word_id(&joined_buf) {
-                if let Some(joined_rp) = model.match_joined_reading(joined_id, tail.tail_chars, &pron)
-                {
-                    let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
-                        - tail.tail_lm_score)
-                        + eff_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
-                    let joined_ac = cfg.reading_weight * joined_rp;
-                    let joined_total = joined_lm + joined_ac;
-                    if joined_total > best_total {
-                        best_total = joined_total;
-                        best_lm = joined_lm;
-                        best_ac = joined_ac;
+        if !nocontext_single_unit {
+            for tail in &ctx.tail_joins {
+                if tail.tail_chars + 1 > 6 {
+                    continue;
+                }
+                joined_buf.clear();
+                joined_buf.push_str(&tail.tail_text);
+                joined_buf.push_str(word);
+                if let Some(joined_id) = model.word_id(&joined_buf) {
+                    if let Some(joined_rp) =
+                        model.match_joined_reading(joined_id, tail.tail_chars, &pron)
+                    {
+                        let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
+                            - tail.tail_lm_score)
+                            + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
+                        let joined_ac =
+                            cfg.reading_weight * joined_rp + abbrev_prior - join_penalty;
+                        let joined_total = joined_lm + joined_ac;
+                        if joined_total > best_total {
+                            best_total = joined_total;
+                            best_lm = joined_lm;
+                            best_ac = joined_ac;
+                        }
                     }
                 }
             }
@@ -1899,8 +2014,15 @@ fn try_decode_single_unit(
             has_oov: false,
         });
     }
-    let rr = if nocontext_single_abbrev { None } else { reranker };
-    Some(finalize_candidates(rr, context_text, scored, limit, cfg))
+    let rr = if nocontext_single_unit { None } else { reranker };
+    Some(finalize_candidates(
+        rr,
+        context_text,
+        scored,
+        limit,
+        unit_neural_eos,
+        cfg,
+    ))
 }
 
 fn finalize_candidates(
@@ -1908,6 +2030,7 @@ fn finalize_candidates(
     context_text: &str,
     mut raw: Vec<ScoredCandidate>,
     limit: usize,
+    neural_eos_weight: f32,
     cfg: &DecoderConfig,
 ) -> DecodeOutcome {
     raw.sort_by(|a, b| {
@@ -1937,7 +2060,7 @@ fn finalize_candidates(
         if unique.len() > 1 && cfg.rerank_top_k > 1 && cfg.neural_weight > 0.0 {
             let k = cfg.rerank_top_k.min(unique.len());
             let texts: Vec<&str> = unique[..k].iter().map(|c| c.text.as_str()).collect();
-            let neural_scores = rr.score_candidates(context_text, &texts, cfg.neural_eos_weight);
+            let neural_scores = rr.score_candidates(context_text, &texts, neural_eos_weight);
             let mut best_base: Option<(f32, usize)> = None;
             let mut rescored: Vec<(f32, usize)> = Vec::with_capacity(k);
             for i in 0..k {

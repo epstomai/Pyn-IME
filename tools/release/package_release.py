@@ -108,11 +108,11 @@ def sdk_dir() -> Path:
 
 
 def build_android(version: str, android_version_code: int | None = None) -> Path:
-    android.ensure_mobile_model(False)
+    env = os.environ.copy()
+    android.ensure_mobile_model(False, env, [])
     run(["cargo", "ndk", "-t", "arm64-v8a", "--platform", "29", "-o", str(android.JNI_OUT),
          "build", "--release", "-p", "ime-android"])
 
-    env = os.environ.copy()
     java_home = android.find_java_home()
     if java_home:
         env["JAVA_HOME"] = java_home
@@ -120,7 +120,7 @@ def build_android(version: str, android_version_code: int | None = None) -> Path
     gradlew = android.ANDROID_DIR / ("gradlew.bat" if os.name == "nt" else "gradlew")
     if os.name != "nt":
         gradlew.chmod(gradlew.stat().st_mode | 0o111)
-    gradle_args = [str(gradlew), "assembleRelease", f"-PpynVersionName={version}"]
+    gradle_args = [str(gradlew), *android.GRADLE_FLAGS, "assembleRelease", f"-PpynVersionName={version}"]
     if android_version_code is not None:
         gradle_args.append(f"-PpynVersionCode={android_version_code}")
     run(gradle_args, cwd=android.ANDROID_DIR, env=env)

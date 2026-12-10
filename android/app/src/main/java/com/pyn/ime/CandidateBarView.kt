@@ -1,37 +1,49 @@
 package com.pyn.ime
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.OverScroller
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.ceil
 
 /**
- * Custom Canvas horizontal candidate strip with smooth drag scrolling and zero View-tree thrashing.
+ * Custom Canvas horizontal candidate strip with smooth drag scrolling, fling, and zero View-tree
+ * thrashing. Candidates are exposed to TalkBack as virtual items.
  */
-class CandidateStripView(context: Context) : View(context) {
+class CandidateStripView(context: Context) : View(context), VirtualKeyHost {
 
     var onPick: ((Int) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val viewConfig = ViewConfiguration.get(context)
+    private val touchSlop = viewConfig.scaledTouchSlop.toFloat()
+    private val minFlingVelocity = viewConfig.scaledMinimumFlingVelocity.toFloat()
+    private val maxFlingVelocity = viewConfig.scaledMaximumFlingVelocity.toFloat()
+    private val scroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
     private var palette = KeyboardTheme.current(context)
+    private val a11y = KeyboardAccessibility(this, this, liftToType = false)
 
     private var items: List<String> = emptyList()
+    /** The first item is the engine's best guess (accent colour); next-word suggestions are not. */
+    private var highlightFirst = true
     private val itemStarts = ArrayList<Float>()
     private val itemEnds = ArrayList<Float>()
     private var totalContentWidth = 0f
@@ -44,12 +56,10 @@ class CandidateStripView(context: Context) : View(context) {
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        textSize = 18f * density
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     }
     private val firstTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        textSize = 18f * density
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -58,18 +68,35 @@ class CandidateStripView(context: Context) : View(context) {
     private val pressedPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tmpRect = RectF()
 
+    init {
+        accessibilityDelegate = a11y
+        applyFontScale()
+    }
+
+    /** Candidate text follows the system font size, capped so it never outgrows the bar. */
+    fun applyFontScale() {
+        val size = 18f * density * KeyboardMetrics.candidateFontScale(context)
+        textPaint.textSize = size
+        firstTextPaint.textSize = size
+        measureItems()
+        invalidate()
+    }
+
     fun refreshTheme() {
         palette = KeyboardTheme.current(context)
         invalidate()
     }
 
-    fun setCandidates(candidates: List<String>) {
+    fun setCandidates(candidates: List<String>, highlightFirst: Boolean = true) {
+        this.highlightFirst = highlightFirst
         items = if (candidates.size > 60) candidates.subList(0, 60) else candidates
+        scroller.forceFinished(true)
         scrollXOffset = 0f
         pressedIndex = -1
         dragging = false
         measureItems()
         invalidate()
+        a11y.invalidateKeys()
     }
 
     /** Number of leading candidates fully visible in the strip at its current scroll position. */
@@ -81,6 +108,8 @@ class CandidateStripView(context: Context) : View(context) {
         return n
     }
 
+    private fun paintFor(i: Int): Paint = if (i == 0 && highlightFirst) firstTextPaint else textPaint
+
     private fun measureItems() {
         itemStarts.clear()
         itemEnds.clear()
@@ -88,8 +117,7 @@ class CandidateStripView(context: Context) : View(context) {
         val minW = 42f * density
         var x = 6f * density
         for ((i, text) in items.withIndex()) {
-            val p = if (i == 0) firstTextPaint else textPaint
-            val w = (p.measureText(text) + padX * 2f).coerceAtLeast(minW)
+            val w = (paintFor(i).measureText(text) + padX * 2f).coerceAtLeast(minW)
             itemStarts.add(x)
             itemEnds.add(x + w)
             x += w
@@ -103,14 +131,22 @@ class CandidateStripView(context: Context) : View(context) {
         setMeasuredDimension(w, h)
     }
 
+    private fun maxScroll(): Float = (totalContentWidth - width.toFloat()).coerceAtLeast(0f)
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            scrollXOffset = scroller.currX.toFloat().coerceIn(0f, maxScroll())
+            postInvalidateOnAnimation()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (items.isEmpty()) return
 
         val h = height.toFloat()
         val cy = h / 2f
-        val maxScroll = (totalContentWidth - width.toFloat()).coerceAtLeast(0f)
-        scrollXOffset = scrollXOffset.coerceIn(0f, maxScroll)
+        scrollXOffset = scrollXOffset.coerceIn(0f, maxScroll())
 
         canvas.save()
         canvas.translate(-scrollXOffset, 0f)
@@ -131,8 +167,8 @@ class CandidateStripView(context: Context) : View(context) {
                 canvas.drawRoundRect(tmpRect, 6f * density, 6f * density, pressedPaint)
             }
 
-            val p = if (i == 0) firstTextPaint else textPaint
-            p.color = if (i == 0) palette.accentOnBar else palette.keyText
+            val p = paintFor(i)
+            p.color = if (i == 0 && highlightFirst) palette.accentOnBar else palette.keyText
             val fm = p.fontMetrics
             val baseline = cy - (fm.ascent + fm.descent) / 2f
             canvas.drawText(items[i], (l + r) / 2f, baseline, p)
@@ -156,12 +192,17 @@ class CandidateStripView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (items.isEmpty()) return false
+        val tracker = velocityTracker ?: VelocityTracker.obtain().also { velocityTracker = it }
+        tracker.addMovement(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // A touch that stops a fling only stops it; it picks nothing.
+                val stoppedFling = !scroller.isFinished
+                scroller.forceFinished(true)
                 downX = event.x
                 lastX = event.x
-                dragging = false
-                pressedIndex = hitIndex(event.x)
+                dragging = stoppedFling
+                pressedIndex = if (stoppedFling) -1 else hitIndex(event.x)
                 invalidate()
                 return true
             }
@@ -172,9 +213,7 @@ class CandidateStripView(context: Context) : View(context) {
                     pressedIndex = -1
                 }
                 if (dragging) {
-                    val dx = lastX - event.x
-                    val maxScroll = (totalContentWidth - width.toFloat()).coerceAtLeast(0f)
-                    scrollXOffset = (scrollXOffset + dx).coerceIn(0f, maxScroll)
+                    scrollXOffset = (scrollXOffset + (lastX - event.x)).coerceIn(0f, maxScroll())
                     invalidate()
                 }
                 lastX = event.x
@@ -185,6 +224,15 @@ class CandidateStripView(context: Context) : View(context) {
                 val wasDrag = dragging
                 pressedIndex = -1
                 dragging = false
+                if (wasDrag) {
+                    tracker.computeCurrentVelocity(1000, maxFlingVelocity)
+                    val vx = tracker.xVelocity
+                    if (abs(vx) > minFlingVelocity && maxScroll() > 0f) {
+                        scroller.fling(scrollXOffset.toInt(), 0, -vx.toInt(), 0, 0, maxScroll().toInt(), 0, 0)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                recycleVelocityTracker()
                 invalidate()
                 if (!wasDrag && idx >= 0 && idx < items.size) {
                     onPick?.invoke(idx)
@@ -194,11 +242,37 @@ class CandidateStripView(context: Context) : View(context) {
             MotionEvent.ACTION_CANCEL -> {
                 pressedIndex = -1
                 dragging = false
+                recycleVelocityTracker()
                 invalidate()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+        a11y.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+
+    override fun virtualKeyCount(): Int = items.size
+
+    override fun virtualKeyBounds(index: Int, out: RectF): Boolean {
+        if (index !in items.indices) return false
+        val l = itemStarts[index] - scrollXOffset
+        val r = itemEnds[index] - scrollXOffset
+        if (r <= 0f || l >= width) return false
+        out.set(l.coerceAtLeast(0f), 0f, r.coerceAtMost(width.toFloat()), height.toFloat())
+        return true
+    }
+
+    override fun virtualKeyDescription(index: Int): CharSequence = items.getOrElse(index) { "" }
+
+    override fun performVirtualKey(index: Int) {
+        if (index in items.indices) onPick?.invoke(index)
     }
 }
 
@@ -219,9 +293,12 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
     interface Listener {
         fun onPickCandidate(index: Int)
+        fun onPickPrediction(text: String)
         fun onToggleExpand(expanded: Boolean)
         fun onToggleSingleChar()
         fun onOpenSettings()
+        fun onOpenEmoji()
+        fun onOpenClipboard()
     }
 
     var listener: Listener? = null
@@ -232,6 +309,8 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     /** First candidate shown in the expanded grid: the ones visible in the strip are not repeated. */
     private var gridStart = 0
     private var currentCandidates: List<String> = emptyList()
+    /** Next-word suggestions on show (no composition); empty otherwise. */
+    private var predictions: List<String> = emptyList()
     private var statusText: String = ""
 
     // Fixed-height 2-row header (22dp preedit/status + 44dp candidates/toolbar) so IME window height never jumps.
@@ -241,6 +320,8 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     private val mainRow: LinearLayout
     private val idleToolbar: LinearLayout
     private val statusBadge: TextView
+    private val emojiBtn: ImageView
+    private val clipboardBtn: ImageView
     private val settingsBtn: ImageView
     private val candidateStrip: CandidateStripView
     private val expandBtn: TextView
@@ -248,6 +329,8 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
     val expandedPanel: ScrollView
     private val expandedGrid: LinearLayout
+
+    val showingPredictions: Boolean get() = predictions.isNotEmpty()
 
     init {
         orientation = VERTICAL
@@ -260,7 +343,6 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             setPadding(dp(12), dp(2), dp(8), 0)
         }
         preeditLabel = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(palette.subText)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
@@ -268,7 +350,6 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         }
         singleCharBtn = TextView(context).apply {
             text = "单字"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(8), dp(1), dp(8), dp(1))
             gravity = Gravity.CENTER
             visibility = INVISIBLE
@@ -291,33 +372,38 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         }
         statusBadge = TextView(context).apply {
             text = statusText
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(palette.subText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        settingsBtn = ImageView(context).apply {
-            setImageResource(R.drawable.ic_settings)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            contentDescription = "设置"
-            isClickable = true
-            setOnClickListener { listener?.onOpenSettings() }
-        }
-        // Idle toolbar: status text (only while loading / on error), settings key at the far right.
+        emojiBtn = toolbarButton(R.drawable.ic_emoji, "表情") { listener?.onOpenEmoji() }
+        clipboardBtn = toolbarButton(R.drawable.ic_clipboard, "剪贴板") { listener?.onOpenClipboard() }
+        settingsBtn = toolbarButton(R.drawable.ic_settings, "设置") { listener?.onOpenSettings() }
+        // Idle toolbar: status text (loading / errors / private field), then emoji, clipboard, settings.
         idleToolbar.addView(statusBadge, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        idleToolbar.addView(emojiBtn, LayoutParams(dp(40), dp(40)))
+        idleToolbar.addView(clipboardBtn, LayoutParams(dp(40), dp(40)))
         idleToolbar.addView(settingsBtn, LayoutParams(dp(40), dp(40)))
 
         candidateStrip = CandidateStripView(context).apply {
             visibility = GONE
-            onPick = { idx -> listener?.onPickCandidate(idx) }
+            onPick = { idx ->
+                if (predictions.isNotEmpty()) {
+                    predictions.getOrNull(idx)?.let { listener?.onPickPrediction(it) }
+                } else {
+                    listener?.onPickCandidate(idx)
+                }
+            }
         }
 
         expandBtn = TextView(context).apply {
             text = "∨"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
             gravity = Gravity.CENTER
             setTextColor(palette.subText)
             visibility = GONE
+            contentDescription = "展开全部候选"
             setOnClickListener { setExpanded(!expanded) }
         }
 
@@ -342,15 +428,35 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             addView(expandedGrid, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
 
+        applyFontScale()
         applyThemeColors()
     }
 
+    private fun toolbarButton(icon: Int, description: String, onClick: () -> Unit): ImageView =
+        ImageView(context).apply {
+            setImageResource(icon)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            contentDescription = description
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
 
     fun refreshTheme() {
         palette = KeyboardTheme.current(context)
         applyThemeColors()
+        applyFontScale()
         candidateStrip.refreshTheme()
         if (expanded) rebuildExpandedGrid()
+    }
+
+    /** Text sizes follow the system font size, capped so the fixed-height bar never overflows. */
+    private fun applyFontScale() {
+        val scale = KeyboardMetrics.candidateFontScale(context).coerceAtMost(1.15f)
+        preeditLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, 12.5f * density * scale)
+        singleCharBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, 11f * density * scale)
+        statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_PX, 13.5f * density * scale)
+        candidateStrip.applyFontScale()
     }
 
     private fun applyThemeColors() {
@@ -361,14 +467,18 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         dividerView.setBackgroundColor(palette.divider)
         expandedPanel.setBackgroundColor(palette.bg)
 
-        val btnBg = GradientDrawable().apply {
-            setColor(palette.chipBg)
-            cornerRadius = dp(6).toFloat()
+        for (btn in listOf(emojiBtn, clipboardBtn, settingsBtn)) {
+            btn.background = StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    GradientDrawable().apply {
+                        setColor(palette.chipBg)
+                        cornerRadius = dp(6).toFloat()
+                    }
+                )
+            }
+            btn.imageTintList = ColorStateList.valueOf(palette.subText)
         }
-        settingsBtn.background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), btnBg)
-        }
-        settingsBtn.imageTintList = ColorStateList.valueOf(palette.subText)
     }
 
     fun setStatus(text: String) {
@@ -382,6 +492,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         candidates: List<String>,
         singleCharMode: Boolean
     ) {
+        predictions = emptyList()
         currentCandidates = candidates
         if (!composing && candidates.isEmpty()) {
             preeditLabel.text = ""
@@ -412,6 +523,28 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         }
     }
 
+    /** Next-word suggestions after a commit; typing anything replaces them. */
+    fun setPredictions(words: List<String>) {
+        if (words.isEmpty()) {
+            clearPredictions()
+            return
+        }
+        setExpanded(false)
+        predictions = words
+        currentCandidates = emptyList()
+        preeditLabel.text = ""
+        singleCharBtn.visibility = INVISIBLE
+        idleToolbar.visibility = GONE
+        candidateStrip.visibility = VISIBLE
+        candidateStrip.setCandidates(words, highlightFirst = false)
+        expandBtn.visibility = GONE
+    }
+
+    fun clearPredictions() {
+        if (predictions.isEmpty()) return
+        setCandidates(false, "", emptyList(), false)
+    }
+
     fun collapseIfExpanded() = setExpanded(false)
 
     /**
@@ -424,6 +557,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         if (expanded == value) return
         expanded = value
         expandBtn.text = if (value) "∧" else "∨"
+        expandBtn.contentDescription = if (value) "收起候选" else "展开全部候选"
         if (value) {
             expandBtn.visibility = VISIBLE
             rebuildExpandedGrid()
@@ -431,40 +565,55 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         listener?.onToggleExpand(value)
     }
 
+    /**
+     * Candidates in rows of five units: short words take one unit, longer ones as many as they
+     * need, so long candidates are not cut off.
+     */
     private fun rebuildExpandedGrid() {
         expandedGrid.removeAllViews()
-        val cols = 5
+        val unitsPerRow = 5
         gridStart = candidateStrip.fullyVisibleCount().coerceAtMost(currentCandidates.size)
-        val limit = currentCandidates.size.coerceAtMost(gridStart + 100)
-        var i = gridStart
-        while (i < limit) {
-            val row = LinearLayout(context).apply {
-                orientation = HORIZONTAL
+        val limit = currentCandidates.size.coerceAtMost(gridStart + 120)
+        val textPx = 17f * density * KeyboardMetrics.candidateFontScale(context)
+        val measure = Paint().apply { textSize = textPx }
+        val panelWidth = if (expandedPanel.width > 0) expandedPanel.width else resources.displayMetrics.widthPixels
+        val unitWidth = (panelWidth - dp(12)) / unitsPerRow.toFloat()
+        var row: LinearLayout? = null
+        var used = 0
+        fun closeRow() {
+            val r = row ?: return
+            if (used in 1 until unitsPerRow) {
+                r.addView(View(context), LayoutParams(0, dp(42), (unitsPerRow - used).toFloat()))
             }
-            for (c in 0 until cols) {
-                val idx = i + c
-                val cell = TextView(context).apply {
-                    gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    if (idx < limit) {
-                        text = currentCandidates[idx]
-                        setTextColor(if (idx == 0) palette.accentOnBar else palette.keyText)
-                        background = GradientDrawable().apply {
-                            setColor(palette.keyBg)
-                            cornerRadius = dp(6).toFloat()
-                        }
-                        setOnClickListener { listener?.onPickCandidate(idx) }
-                    }
-                }
-                row.addView(cell, LayoutParams(0, dp(42), 1f).apply {
-                    setMargins(dp(3), dp(3), dp(3), dp(3))
-                })
-            }
-            expandedGrid.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            i += cols
         }
+        for (idx in gridStart until limit) {
+            val text = currentCandidates[idx]
+            val units = ceil((measure.measureText(text) + dp(20)) / unitWidth).toInt().coerceIn(1, unitsPerRow)
+            if (row == null || used + units > unitsPerRow) {
+                closeRow()
+                row = LinearLayout(context).apply { orientation = HORIZONTAL }
+                expandedGrid.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                used = 0
+            }
+            val cell = TextView(context).apply {
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, textPx)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                this.text = text
+                setTextColor(if (idx == 0) palette.accentOnBar else palette.keyText)
+                background = GradientDrawable().apply {
+                    setColor(palette.keyBg)
+                    cornerRadius = dp(6).toFloat()
+                }
+                setOnClickListener { listener?.onPickCandidate(idx) }
+            }
+            row?.addView(cell, LayoutParams(0, dp(42), units.toFloat()).apply {
+                setMargins(dp(3), dp(3), dp(3), dp(3))
+            })
+            used += units
+        }
+        closeRow()
         expandedPanel.scrollTo(0, 0)
     }
 

@@ -37,7 +37,14 @@ TH32CS_SNAPMODULE32 = 0x00000010
 ZH_CN_SORTORDER_ITEM0_KEY = rf"Software\Microsoft\CTF\SortOrder\AssemblyItem\{LANGID_STR}\{{34745C63-B2F0-4784-8B67-5E12C8701A31}}\00000000"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "PynServer"
+# Shared pipe name from before the per-user names (ime_ipc DEFAULT_PIPE_NAME); the service still
+# listens on it for TSF DLLs loaded before an upgrade.
+COMPAT_PIPE_NAME = r"\\.\pipe\PynTSF_v1"
 _GEN_DLL_RE = re.compile(r"^ime_tsf(?:_x86)?_g([0-9a-f]{4})\.dll$", re.IGNORECASE)
+# Copies renamed aside because they were in use during an upgrade: `*.old`, `*.old.<stamp>` (this
+# script and the release installer both use this naming).
+_OLD_COPY_RE = re.compile(r"\.old(\.|$)", re.IGNORECASE)
+SESSION_MANAGER_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager"
 _TIP_ID_RE = re.compile(r"^0804:(\{[0-9A-F-]+\})(\{[0-9A-F-]+\})$", re.IGNORECASE)
 
 
@@ -467,10 +474,26 @@ def _unregister_generation(gen: int) -> None:
         _delete_key_tree(winreg.HKEY_LOCAL_MACHINE, item_key, 0)
 
 
+def _is_pending_delete(path: Path) -> bool:
+    """True if `path` is already queued in PendingFileRenameOperations."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SESSION_MANAGER_KEY) as k:
+            ops, _ = winreg.QueryValueEx(k, "PendingFileRenameOperations")
+    except OSError:
+        return False
+    target = ("\\??\\" + os.path.abspath(str(path))).lower()
+    return any(isinstance(op, str) and op.lower() == target for op in (ops or []))
+
+
 def _schedule_delete_on_reboot(path: Path) -> bool:
+    # Each deploy retries locked leftovers; queue every path only once.
+    if _is_pending_delete(path):
+        return True
     try:
         return bool(
-            ctypes.windll.kernel32.MoveFileExW(str(path), None, MOVEFILE_DELAY_UNTIL_REBOOT)
+            ctypes.windll.kernel32.MoveFileExW(
+                os.path.abspath(str(path)), None, MOVEFILE_DELAY_UNTIL_REBOOT
+            )
         )
     except Exception:
         return False
@@ -488,14 +511,18 @@ def _cleanup_obsolete_dlls(target_dir: Path, keep_names: set[str]) -> list[Path]
         if low in keep_lower:
             continue
         is_obsolete_tsf = low.startswith("ime_tsf") and (".dll" in low)
-        is_exe_old = low.startswith("ime-server.exe.old.") or low.startswith(
-            "ime-settings.exe.old."
-        )
-        if not (is_obsolete_tsf or is_exe_old):
+        is_old_copy = bool(_OLD_COPY_RE.search(low))
+        if not (is_obsolete_tsf or is_old_copy):
             continue
         if not _try_remove_file(p):
             _schedule_delete_on_reboot(p)
             locked.append(p)
+    models_dir = target_dir / "models"
+    if models_dir.is_dir():
+        for p in models_dir.iterdir():
+            if p.is_file() and _OLD_COPY_RE.search(p.name) and not _try_remove_file(p):
+                _schedule_delete_on_reboot(p)
+                locked.append(p)
     return locked
 
 
@@ -582,10 +609,24 @@ def _copy_if_changed(src: Path, dst: Path) -> bool:
     return True
 
 
+def _request_server_shutdown(srv: Path) -> None:
+    """Ask a running service to exit: on the caller's per-user pipe (the default), else on the
+    shared compatibility name (an admin shell of another account computes a different per-user
+    pipe name)."""
+    res = subprocess.run([str(srv), "--shutdown"], capture_output=True, encoding="utf-8", errors="replace", check=False)
+    if res.returncode != 0 and _exe_in_use(srv):
+        subprocess.run(
+            [str(srv), "--pipe", COMPAT_PIPE_NAME, "--shutdown"],
+            capture_output=True,
+            encoding="utf-8", errors="replace",
+            check=False,
+        )
+
+
 def _shutdown_server_and_wait(srv: Path, timeout_sec: float = 3.0) -> None:
     if not srv.exists():
         return
-    subprocess.run([str(srv), "--shutdown"], capture_output=True, text=True, check=False)
+    _request_server_shutdown(srv)
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         try:
@@ -641,7 +682,48 @@ def _register_tip_and_migrate(
 
     # Re-confirm after removing old generations in case ILOT_UNINSTALL cleared defaults.
     _ensure_zh_cn_default_tip(target_gen, remove_gens)
-    return _activate_session(dll_x64)
+    result = _activate_session(dll_x64)
+    _stop_admin_spawned_server(dll_x64.parent / "ime-server.exe")
+    return result
+
+
+def _exe_in_use(exe: Path) -> bool:
+    """A running .exe cannot be opened for writing."""
+    try:
+        with open(exe, "rb+"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _stop_admin_spawned_server(srv: Path) -> None:
+    """Make sure no ime-server keeps running with admin rights after the elevated activation.
+
+    Current TIP builds no longer start the service from elevated processes; older DLLs did when
+    `regsvr32 /i:activate` activated them in this elevated process tree. The input method starts
+    the service with normal rights on the next keystroke.
+    """
+    if not is_admin() or not srv.exists():
+        return
+    deadline = time.monotonic() + 5.0
+    while _exe_in_use(srv) and time.monotonic() < deadline:
+        _request_server_shutdown(srv)
+        time.sleep(0.3)
+    if _exe_in_use(srv):
+        quoted = str(srv).replace("'", "''")
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-Process -Name ime-server -ErrorAction SilentlyContinue | "
+                f"Where-Object {{ $_.Path -eq '{quoted}' }} | Stop-Process -Force",
+            ],
+            capture_output=True,
+            check=False,
+        )
 
 
 def cmd_deploy(args) -> None:
@@ -880,6 +962,12 @@ def cmd_unregister(args) -> None:
 
 
 def cmd_start(args) -> None:
+    if is_admin():
+        raise SystemExit(
+            "refusing to start ime-server from an elevated (Administrator) shell: it would keep "
+            "running with admin rights. Run `install_tsf.py start` from a normal terminal, or just "
+            "start typing - the input method starts the server with normal rights."
+        )
     srv = Path(args.dir) / "ime-server.exe"
     if not srv.exists():
         srv = ROOT / "target" / "release" / "ime-server.exe"
@@ -908,7 +996,7 @@ def cmd_start(args) -> None:
     deadline = time.monotonic() + 3.0
     pong_out = None
     while time.monotonic() < deadline:
-        res = subprocess.run([str(srv), "--ping"], capture_output=True, text=True)
+        res = subprocess.run([str(srv), "--ping"], capture_output=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             pong_out = res.stdout.strip()
             break
@@ -923,11 +1011,19 @@ def _create_settings_shortcut(target_exe: Path) -> None:
     appdata = os.environ.get("APPDATA", "")
     if not appdata or not target_exe.exists():
         return
-    programs_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    user_programs = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    _try_remove_file(user_programs / "Input Engine 设置.lnk")
+    if is_admin():
+        # Same all-users folder as the release installer (install.ps1); drop the per-user link so
+        # the Start menu does not list "Pyn 设置" twice.
+        common = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+        programs_dir = common / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Pyn"
+        programs_dir.mkdir(parents=True, exist_ok=True)
+        _try_remove_file(user_programs / "Pyn 设置.lnk")
+    else:
+        programs_dir = user_programs
     if not programs_dir.exists():
         return
-    old_lnk = programs_dir / "Input Engine 设置.lnk"
-    _try_remove_file(old_lnk)
     lnk = programs_dir / "Pyn 设置.lnk"
     ps = (
         f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{str(lnk)}');"
@@ -964,7 +1060,12 @@ def cmd_stop(args) -> None:
         srv = ROOT / "target" / "release" / "ime-server.exe"
     if not srv.exists():
         raise SystemExit("ime-server.exe not found")
-    res = subprocess.run([str(srv), "--shutdown"], capture_output=True, text=True)
+    res = subprocess.run([str(srv), "--shutdown"], capture_output=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        # e.g. an admin shell of another account: its per-user pipe name differs.
+        res = subprocess.run(
+            [str(srv), "--pipe", COMPAT_PIPE_NAME, "--shutdown"], capture_output=True, encoding="utf-8", errors="replace"
+        )
     if res.returncode == 0:
         print(res.stdout.strip())
     else:
@@ -1002,7 +1103,7 @@ def cmd_status(args) -> None:
     if not srv.exists():
         srv = ROOT / "target" / "release" / "ime-server.exe"
     if srv.exists():
-        res = subprocess.run([str(srv), "--ping"], capture_output=True, text=True)
+        res = subprocess.run([str(srv), "--ping"], capture_output=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             print(f"ime-server ping: {res.stdout.strip()}")
         else:

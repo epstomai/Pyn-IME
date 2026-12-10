@@ -140,6 +140,19 @@ macro_rules! tsf_log {
 
 pub(crate) use tsf_log;
 
+/// Runs `f`; a panic becomes `fallback()` and a log line instead of unwinding into the host (a
+/// panic crossing an `extern "system"` boundary aborts the host process). Only `site` is logged:
+/// panic messages may quote what the user typed.
+pub fn catch_panic<T>(site: &str, fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            tsf_log!("panic", "caught a panic in {site}");
+            fallback()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +194,11 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), MAX_LOG_BYTES + 1);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn catch_panic_returns_the_fallback() {
+        assert_eq!(catch_panic("test", || 0, || 7), 7);
+        assert_eq!(catch_panic("test", || 0, || -> i32 { panic!("boom") }), 0);
     }
 }

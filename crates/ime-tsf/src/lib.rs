@@ -10,6 +10,7 @@ mod globals;
 pub mod guids;
 mod lang_bar;
 mod register;
+mod server_link;
 mod text_service;
 
 use std::ffi::c_void;
@@ -167,6 +168,22 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
 #[no_mangle]
 pub unsafe extern "system" fn DllInstall(b_install: BOOL, psz_cmd_line: PCWSTR) -> HRESULT {
     debug_log::refresh_enabled();
+    // `regsvr32 /u /n /i:restore-default` (uninstall, install rollback): hand the zh-CN default
+    // back to the input method Pyn replaced. Never fails.
+    if !b_install.as_bool()
+        && !psz_cmd_line.is_null()
+        && String::from_utf16_lossy(psz_cmd_line.as_wide())
+            .trim()
+            .eq_ignore_ascii_case("restore-default")
+    {
+        let hr = register::restore_previous_default();
+        tsf_log!(
+            "com",
+            "DllInstall b_install=false cmd=restore-default hr=0x{:08x}",
+            hr.0 as u32
+        );
+        return hr;
+    }
     if b_install.as_bool() && !psz_cmd_line.is_null() {
         let mut len = 0usize;
         while *psz_cmd_line.0.add(len) != 0 {
@@ -277,6 +294,7 @@ mod tests {
                 candidates: vec!["你好".into(), "拟好".into()],
                 selected_in_page: 0,
                 is_toast: false,
+                status_note: String::new(),
             },
             None,
         );

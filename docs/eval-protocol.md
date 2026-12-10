@@ -39,6 +39,26 @@
 
 出错时回复 `{"ok":false,"error":"…"}`。
 
+`hello` 回复的 `capabilities` 还报告可选的转换功能：`fuzzy`（已开启的模糊音规则编号，空列表为关闭）、`typo`（是否开启纠错）、`rich`（是否改用 TSF / Android 所用的富解码器）。评测器把开启的功能记入报告的 `features` 字段。`ime-cli` 的相关开关：
+
+| 开关 | 含义 |
+|---|---|
+| `--fuzzy <规则,…>` / `--fuzzy all` | 开启模糊音。规则编号：`z_zh`、`c_ch`、`s_sh`、`n_l`、`f_h`、`r_l`、`an_ang`、`en_eng`、`in_ing`、`ian_iang`、`uan_uang`，双向生效，可任意组合 |
+| `--typo` | 开启纠错：相邻字母对调、按到邻键、漏打一个字母；按键串本身是正常拼音时不介入 |
+| `--fuzzy-penalty <分>` / `--typo-penalty <分>` | 调参用：每处模糊音 / 每处纠错的扣分（自然对数，默认 6.5 / 10） |
+| `--rich` | 用富解码器转换（不学习，用于检查切分与候选） |
+
+交互模式（`--interactive`）可用 `:fuzzy <规则|all|off>`、`:typo on|off` 随时切换，上屏后显示下一词联想。
+
+`predict` 不属于评测协议，用来查看下一词联想：按当前上文给出候选词（已去重，只含汉字，不含虚词、语气词单字；上文为空或以标点结尾时为空），`ms` 是耗时。
+
+```
+→ {"op":"context","segments":[{"text":"中国","keys":"zhongguo"}]}
+← {"ok":true,"accepted":true}
+→ {"op":"predict","n":4}
+← {"ok":true,"words":["人","经济","特色","人民"],"ms":0.09}
+```
+
 ## 用例格式
 
 `eval/sets/<套件>.jsonl`，每行一条：
@@ -56,6 +76,8 @@
 | `expected` | 期望文字 |
 | `focus` | 门禁字在期望文字里的位置；判定只看这些位置 |
 | `tags` / `source` | 标签与来源 |
+| `group` | 可选：报告里的分组，每组另起一行 `g:<组名>`（目前只有 `typing_habits` 使用） |
+| `requires` | 可选：用例需要引擎开启的功能（`fuzzy` 或 `typo`）；未开启时照常计分，该组的表格行尾注明 `(needs …, off)` |
 
 ## 套件
 
@@ -68,6 +90,9 @@
 | `pollution` | 先按脚本误选若干次，再重跑前三套（`function_words`、`incremental`、`abbrev`）的门禁用例；干净时通过、污染后失败的记为回归，报告同时记录干净态通过数 `clean_passed` | 回归数须为零 |
 | `de_grammar` | 「的 / 得 / 地」的语法区分 | 否，只计分 |
 | `general` | Tatoeba 日常句子，按标点切成分句，前面的分句作上文 | 否，只计分 |
+| `typing_habits` | 按真实打字习惯手写的按键串（122 条），分五组：`lue`（「略」「虐」按 `ue` 打）、`abbrev`（全简拼、首全尾简、打到半截的音节）、`fuzzy`（模糊音，需 `--fuzzy all`）、`typo`（手误，需 `--typo`）、`weak`（他/她/它与音译人名，已知弱项） | `lue`、`abbrev` 两组（44 条）是；其余只计分 |
+
+`modern_orthography` 与 `typing_habits` 不在默认套件里，要用 `--suites` 指定；它们不改变默认评测的任何指标。
 
 ## 指标
 
@@ -76,6 +101,7 @@
 - `CER`：首选相对期望文字的字错误率（编辑距离 / 期望字数）。
 - `focus`：门禁字位置全部正确的比例。
 - `gate fail`：门禁用例的失败数，发布前必须为零。
+- `g:<组名>` 行：带 `group` 字段的套件再按组统计一遍；`all` / `dev` / `heldout` 行照旧。
 
 ## 命令
 
@@ -85,4 +111,8 @@ python tools/evalkit/run_eval.py --engine oracle      # 自检：必须满分
 python tools/evalkit/run_eval.py --engine echo        # 自检：必须全败
 python tools/evalkit/run_eval.py --engine rime-gram   # Rime + 万象语法模型
 python tools/evalkit/run_eval.py --engine cmd --cmd "target/release/ime-cli.exe --jsonl"
+python tools/evalkit/run_eval.py --engine cmd --cmd "target/release/ime-cli.exe --jsonl --fuzzy all --typo" --suites typing_habits
+python tools/evalkit/build_sets.py --suites typing_habits   # 只重写指定套件，其余评测集不动
+python tools/evalkit/dump_outputs.py --cmd "target/release/ime-cli.exe --jsonl" --out a.jsonl   # 逐条记录 convert 回复
+python tools/evalkit/dump_outputs.py --compare a.jsonl b.jsonl   # 两次输出是否逐字节一致
 ```

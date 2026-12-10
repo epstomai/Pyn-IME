@@ -7,6 +7,7 @@ pub mod decoder;
 pub mod domain;
 pub mod model;
 pub mod pinyin;
+pub mod quick;
 pub mod reranker;
 pub mod slim;
 pub mod user_dict;
@@ -16,8 +17,15 @@ use std::sync::Arc;
 
 pub use decoder::{CandidateItem, CandidateKind, DecoderConfig, RichDecodeOutcome};
 pub use model::Model;
+pub use pinyin::FuzzyRules;
+pub use quick::{
+    is_v_mode, quick_candidates, CustomPhrases, LocalDateTime, QuickCandidate, QuickOptions,
+};
 pub use reranker::Reranker;
-pub use user_dict::{is_learnable_english, LearnConfig, UserMemory, UserStats};
+pub use user_dict::{
+    is_learnable_english, ImportReport, LearnConfig, UserDictLoad, UserMemory, UserStats,
+    UserWordKind, UserWordView,
+};
 
 /// A piece of the text before the caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +225,8 @@ mod tests {
     use super::*;
     use crate::model::{LexEntry, LexTable, BOS_ID, EOS_ID, PAUSE_ID};
     use crate::pinyin::{
-        build_dag, pack_abbrev_tail, pack_exact, pack_initials, syllable_id, DagEdgeKind,
+        build_dag, pack_abbrev_tail, pack_exact, pack_initials, syllable_id, syllable_str,
+        DagEdgeKind,
     };
 
     fn make_toy_model() -> Model {
@@ -498,6 +507,22 @@ mod tests {
         assert_eq!(lv.edges_from[0][0].kind, DagEdgeKind::Exact(syllable_id("lv").unwrap()));
         assert_eq!(lv.edges_from[2][0].kind, DagEdgeKind::Exact(syllable_id("nv").unwrap()));
 
+        // Everyday spellings `lue` / `nue` alias the canonical `lve` / `nve` (策略, 虐待).
+        assert_eq!(syllable_id("lue"), syllable_id("lve"));
+        assert_eq!(syllable_id("nue"), syllable_id("nve"));
+        assert_eq!(syllable_id("jue").map(syllable_str), Some("jue"));
+        let celue = build_dag("celue");
+        assert!(celue.exact_only);
+        assert!(celue.edges_from[2]
+            .iter()
+            .any(|e| e.end == 5 && e.kind == DagEdgeKind::Exact(syllable_id("lve").unwrap())));
+        let nuedai = build_dag("nuedai");
+        assert!(nuedai.exact_only);
+        assert!(nuedai.edges_from[0]
+            .iter()
+            .any(|e| e.end == 3 && e.kind == DagEdgeKind::Exact(syllable_id("nve").unwrap())));
+        assert!(crate::pinyin::is_standard_pinyin_prefix("zhanlue"));
+
         let haod = build_dag("haod");
         assert!(!haod.exact_only);
         assert!(haod.edges_from[3]
@@ -638,7 +663,7 @@ mod tests {
 
         // Explicit priority config defaults: fuzzy and typo disabled so exact always wins.
         let cfg = DecoderConfig::default();
-        assert!(!cfg.fuzzy_enabled);
+        assert!(cfg.fuzzy_rules.is_empty());
         assert!(!cfg.typo_correction_enabled);
     }
 
@@ -1957,5 +1982,78 @@ mod tests {
                 "rich ctx={ctx:?} keys={keys:?}"
             );
         }
+    }
+
+    #[test]
+    fn toy_fuzzy_pinyin_reads_confused_syllables_only_when_enabled() {
+        use crate::decoder::{decode_rich_with_user, decode_with_user};
+        let model = make_toy_model();
+        let exact = DecoderConfig::default();
+        let fuzzy = DecoderConfig {
+            fuzzy_rules: FuzzyRules::from_ids(["s_sh", "an_ang"]),
+            ..DecoderConfig::default()
+        };
+        let top1 = |keys: &str, cfg: &DecoderConfig| {
+            decode_with_user(&model, None, None, keys, "", 5, cfg)
+                .candidates
+                .into_iter()
+                .next()
+        };
+        // `si` + `me` and `yin` + `han` read nothing exactly in the toy lexicon.
+        assert_ne!(top1("sime", &exact).as_deref(), Some("什么"));
+        assert_ne!(top1("yinhan", &exact).as_deref(), Some("银行"));
+        assert_eq!(top1("sime", &fuzzy).as_deref(), Some("什么"));
+        assert_eq!(top1("yinhan", &fuzzy).as_deref(), Some("银行"));
+        // Exact pinyin keeps its readings.
+        assert_eq!(top1("shime", &fuzzy).as_deref(), Some("什么"));
+        assert_eq!(top1("xian", &fuzzy).as_deref(), Some("先"));
+        assert_eq!(top1("yinhang", &fuzzy).as_deref(), Some("银行"));
+        // Rules not enabled stay off.
+        let other = DecoderConfig {
+            fuzzy_rules: FuzzyRules::from_ids(["z_zh"]),
+            ..DecoderConfig::default()
+        };
+        assert_ne!(top1("sime", &other).as_deref(), Some("什么"));
+
+        // The rich decoder segments the typed keys and offers the fuzzy word first.
+        let rich = decode_rich_with_user(&model, None, None, "sime", "", 10, &fuzzy);
+        assert_eq!(rich.items.first().map(|c| c.text.as_str()), Some("什么"));
+        assert_eq!(rich.segmented_preedit, "si'me");
+    }
+
+    #[test]
+    fn toy_typo_correction_fixes_swapped_letters_only_when_enabled() {
+        use crate::decoder::decode_with_user;
+        let model = make_toy_model();
+        let typo = DecoderConfig {
+            typo_correction_enabled: true,
+            ..DecoderConfig::default()
+        };
+        let top1 = |keys: &str, cfg: &DecoderConfig| {
+            decode_with_user(&model, None, None, keys, "", 5, cfg)
+                .candidates
+                .into_iter()
+                .next()
+        };
+        assert_ne!(top1("kauile", &DecoderConfig::default()).as_deref(), Some("快乐"));
+        assert_eq!(top1("kauile", &typo).as_deref(), Some("快乐"));
+        assert_eq!(top1("kuaile", &typo).as_deref(), Some("快乐"));
+        assert_eq!(top1("yinhagn", &typo).as_deref(), Some("银行"));
+    }
+
+    #[test]
+    fn toy_predict_next_words_reads_model_continuations() {
+        use crate::decoder::predict_next_words;
+        let model = make_toy_model();
+        assert_eq!(predict_next_words(&model, "银", None, 5), ["杏", "行"]);
+        assert_eq!(predict_next_words(&model, "银", None, 1), ["杏"]);
+        assert!(predict_next_words(&model, "银", None, 0).is_empty());
+        // No context, sentence end: nothing to continue.
+        assert!(predict_next_words(&model, "", None, 5).is_empty());
+        assert!(predict_next_words(&model, "银。", None, 5).is_empty());
+        // `吃过饭` continues with the particle 了 (never offered alone) or an unlikely 乐.
+        assert!(predict_next_words(&model, "吃过饭", None, 5).is_empty());
+        // `银行` only ends a sentence.
+        assert!(predict_next_words(&model, "银行", None, 5).is_empty());
     }
 }

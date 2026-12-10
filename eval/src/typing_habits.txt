@@ -1,0 +1,171 @@
+# 打字习惯评测集：按真实打字习惯手写的按键串（不是由汉字反推的标准拼音）。
+#
+# 格式沿用 abbrev.txt：每行 [上文 >> ]期望文字 || keys=<实际按键>。
+# @ 行设定其后各行的属性：suite / gate / tags / group，以及可选的 requires：
+#   - requires=fuzzy：模糊音用例，按全部规则开启（ime-cli --fuzzy all）时应答对；
+#   - requires=typo：纠错用例，开启纠错（ime-cli --typo）时应答对。
+# 带 requires 的用例和已知弱项（group=weak）一律不设门禁，只统计；报告按 group 分行。
+# 本套件不在 run_eval.py 的默认套件里：--suites typing_habits 单独跑。
+
+# lue / nue：「略」「虐」按日常键盘习惯打 ue（标准写法是 ve）。
+@ suite=typing_habits gate=1 group=lue tags=lue写法
+策略 || keys=celue
+忽略 || keys=hulue
+战略 || keys=zhanlue
+虐待 || keys=nuedai
+掠夺 || keys=lueduo
+侵略 || keys=qinlue
+省略 || keys=shenglue
+谋略 || keys=moulue
+疟疾 || keys=nueji
+肆虐 || keys=sinue
+这是一个好策略 || keys=zheshiyigehaocelue
+不要忽略细节 || keys=buyaohuluexijie
+国家发展战略 || keys=guojiafazhanzhanlue
+动物不应该被虐待 || keys=dongwubuyinggaibeinuedai
+敌人掠夺了村庄 || keys=direnlueduolecunzhuang
+
+# 常见简拼：全简拼、首全尾简、打到半截就选词。
+@ suite=typing_habits gate=1 group=abbrev tags=简拼,全简拼
+我们 || keys=wm
+什么 || keys=sm
+怎么 || keys=zm
+现在 || keys=xz
+今天 || keys=jt
+明天 || keys=mt
+昨天 || keys=zt
+大家 || keys=dj
+你好 || keys=nh
+北京大学 || keys=bjdx
+中国人民 || keys=zgrm
+人民币 || keys=rmb
+共产党 || keys=gcd
+人工智能 || keys=rgzn
+计算机 || keys=jsj
+谢谢你 || keys=xxn
+
+@ suite=typing_habits gate=1 group=abbrev tags=简拼,首全尾简
+中国人 || keys=zhongguor
+北京大学 || keys=beijingdx
+谢谢你 || keys=xiexn
+这个问题 || keys=zhegewt
+明天见 || keys=mingtj
+大家好 || keys=dajiah
+我们一起去 || keys=womenyiqiq
+
+@ suite=typing_habits gate=1 group=abbrev tags=简拼,半截音节
+中国 || keys=zhongg
+今天 || keys=jint
+明天 || keys=mingt
+电脑 || keys=diann
+手机 || keys=shouj
+谢谢 || keys=xiex
+
+# 常见模糊音：平翘舌、n/l、f/h、r/l、前后鼻音。只在开启模糊音时检查。
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,z/zh
+中国 || keys=zongguo
+知道 || keys=zidao
+正在 || keys=zengzai
+专家 || keys=zuanjia
+这个周末 || keys=zhegezoumo
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,c/ch
+吃饭 || keys=cifan
+出去 || keys=cuqu
+长江 || keys=cangjiang
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,s/sh
+时间 || keys=sijian
+老师 || keys=laosi
+事情 || keys=siqing
+生日 || keys=sengri
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,n/l
+能力 || keys=lengli
+男生 || keys=lansheng
+牛奶 || keys=liulai
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,f/h
+湖南 || keys=funan
+飞机 || keys=heiji
+发现 || keys=haxian
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,r/l
+热闹 || keys=lenao
+容易 || keys=longyi
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,前后鼻音
+帮忙 || keys=banmang
+当然 || keys=danran
+风景 || keys=fenjing
+明天 || keys=mintian
+心情 || keys=xinqin
+星期 || keys=xinqi
+漂亮 || keys=piaolian
+双方 || keys=shuanfang
+光明 || keys=guanming
+黄色 || keys=huanse
+
+@ suite=typing_habits gate=0 group=fuzzy requires=fuzzy tags=模糊音,句子
+我要去吃饭 || keys=woyaoqucifan
+老师好 || keys=laosihao
+你知道吗 || keys=nizidaoma
+我们一起出去玩 || keys=womenyiqicuquwan
+我们明天见 || keys=womenmintianjian
+
+# 常见手误：相邻字母对调、按到邻键、漏打字母。只在开启纠错时检查。
+@ suite=typing_habits gate=0 group=typo requires=typo tags=纠错,对调
+中国 || keys=zhognguo
+你好 || keys=nihoa
+谢谢 || keys=xeixie
+我们 || keys=womne
+睡觉 || keys=shuijaio
+工作 || keys=gognzuo
+学习 || keys=xeuxi
+知道 || keys=zhidoa
+快乐 || keys=kauile
+怎么 || keys=zneme
+朋友 || keys=pengyuo
+今天 || keys=jintain
+什么 || keys=shemne
+
+@ suite=typing_habits gate=0 group=typo requires=typo tags=纠错,邻键
+中国 || keys=zhingguo
+我们 || keys=wpmen
+学生 || keys=xuesjeng
+手机 || keys=shoujo
+计算机 || keys=jisuanjo
+老师 || keys=lsoshi
+老师 || keys=laoshj
+
+@ suite=typing_habits gate=0 group=typo requires=typo tags=纠错,漏字母
+中国 || keys=zhngguo
+上班 || keys=shngban
+明天 || keys=mngtian
+中国 || keys=zhonguo
+
+@ suite=typing_habits gate=0 group=typo requires=typo tags=纠错,句子
+我很好 || keys=wohenhoa
+今天我们去工作 || keys=jintianwomenqugognzuo
+我知道了 || keys=wozhidoale
+
+# 已知弱项：他/她/它与音译人名。只统计，不设门禁。
+@ suite=typing_habits gate=0 group=weak tags=弱项,他她它
+她是我的妹妹 || keys=tashiwodemeimei
+她很漂亮 || keys=tahenpiaoliang
+她的裙子很好看 || keys=tadequnzihenhaokan
+她怀孕了 || keys=tahuaiyunle
+它是一只猫 || keys=tashiyizhimao
+小猫在找它的妈妈 || keys=xiaomaozaizhaotademama
+这本书很好它很有用 || keys=zhebenshuhenhaotahenyouyong
+我喜欢她 || keys=woxihuanta
+
+@ suite=typing_habits gate=0 group=weak tags=弱项,音译人名
+汤姆 || keys=tangmu
+玛丽 || keys=mali
+约翰 || keys=yuehan
+杰克 || keys=jieke
+汤姆是我的朋友 || keys=tangmushiwodepengyou
+玛丽喜欢唱歌 || keys=malixihuanchangge
+约翰去了北京 || keys=yuehanqulebeijing
+杰克是个好人 || keys=jiekeshigehaoren

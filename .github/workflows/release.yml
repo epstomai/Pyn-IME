@@ -1,5 +1,8 @@
-name: Release
+name: Build & Release
 
+# Pushes to main (and manual runs) only build, test and upload workflow artifacts: no GitHub
+# Release is created and no version number is bumped.
+# Pushing a vX.Y.Z tag builds with that version and publishes it as the latest formal Release.
 on:
   push:
     branches:
@@ -8,11 +11,6 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag (e.g. v0.2.0; leave empty to auto-bump next vX.Y.Z)'
-        required: false
-        default: ''
-        type: string
       models_tag:
         description: 'Release tag carrying models (default: auto-detect)'
         required: false
@@ -23,8 +21,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release
-  cancel-in-progress: false
+  # Tag runs publish a release and are never cancelled; a newer push supersedes an older branch build.
+  group: ${{ startsWith(github.ref, 'refs/tags/') && format('release-{0}', github.ref_name) || format('build-{0}', github.ref) }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   prepare:
@@ -32,6 +31,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      is_release: ${{ steps.meta.outputs.is_release }}
       android_version_code: ${{ steps.meta.outputs.android_version_code }}
       models_tag: ${{ steps.meta.outputs.models_tag }}
     steps:
@@ -43,28 +43,38 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Compute release metadata
+      - name: Compute build metadata
         id: meta
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
           MODELS_TAG_INPUT: ${{ inputs.models_tag }}
           PYN_MODELS_TAG_VAR: ${{ vars.PYN_MODELS_TAG }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && "$REF" == refs/tags/* ]]; then
+          CARGO_VERSION="$(python tools/release/next_version.py --cargo-version)"
+          if [[ "$REF" == refs/tags/v* ]]; then
+            # Formal release: the version comes from the tag (strict vX.Y.Z, newer than every other
+            # release/tag) and is baked into the binaries through PYN_RELEASE_VERSION.
             TAG="$REF_NAME"
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
+            if ! VERSION="$(python tools/release/next_version.py --repo "$GITHUB_REPOSITORY" --check-tag "$TAG")"; then
+              echo "::error::Release tag '$TAG' rejected (expected vX.Y.Z newer than existing releases), see log above."
+              exit 1
+            fi
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "::warning::Tag $TAG differs from Cargo.toml version $CARGO_VERSION; the binaries report $VERSION."
+            fi
+            IS_RELEASE=true
           else
-            TAG="$(python tools/release/next_version.py --repo "$GITHUB_REPOSITORY")"
+            # Development build: Cargo.toml version plus SemVer build metadata. The updater compares
+            # it like X.Y.Z (only a strictly newer release is offered) and the build stays traceable.
+            TAG=""
+            VERSION="${CARGO_VERSION}+dev.${GITHUB_RUN_NUMBER}"
+            IS_RELEASE=false
           fi
 
-          VERSION="${TAG#v}"
           ANDROID_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
           MODELS_ARG="${MODELS_TAG_INPUT:-$PYN_MODELS_TAG_VAR}"
           MODELS_TAG="$(python tools/release/fetch_models.py --repo "$GITHUB_REPOSITORY" --tag "$MODELS_ARG" --exclude-tag "$TAG" --resolve-only)"
@@ -72,9 +82,35 @@ jobs:
           {
             echo "tag=$TAG"
             echo "version=$VERSION"
+            echo "is_release=$IS_RELEASE"
             echo "android_version_code=$ANDROID_VERSION_CODE"
             echo "models_tag=$MODELS_TAG"
           } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Build metadata"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Publish GitHub Release: $IS_RELEASE${TAG:+ (\`$TAG\`)}"
+            echo "- Models from: \`$MODELS_TAG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test
+
+      # Regression tests that need models/ skip themselves when the models are not fetched.
+      - name: Run tests
+        run: cargo test --workspace
 
   build-windows:
     needs: prepare
@@ -113,7 +149,8 @@ jobs:
           name: dist-windows
           path: dist/Pyn-*-windows.zip
           if-no-files-found: error
-          retention-days: 1
+          # Branch builds are only delivered as artifacts; tag builds also land in the Release.
+          retention-days: ${{ needs.prepare.outputs.is_release == 'true' && 1 || 14 }}
 
   build-android:
     needs: prepare
@@ -228,10 +265,12 @@ jobs:
           name: dist-android
           path: dist/Pyn-*-android-arm64.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ needs.prepare.outputs.is_release == 'true' && 1 || 14 }}
 
   publish:
-    needs: [prepare, build-windows, build-android]
+    # Only tag builds publish; branch builds stop after uploading artifacts.
+    needs: [prepare, test, build-windows, build-android]
+    if: needs.prepare.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -259,10 +298,12 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Re-run of a tag build: refresh the assets and keep it the latest formal release.
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
+              --verify-tag \
               --title "Pyn ${VERSION}" \
               --generate-notes \
               --latest

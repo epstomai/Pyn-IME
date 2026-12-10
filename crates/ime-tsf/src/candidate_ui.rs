@@ -1,9 +1,10 @@
 //! Floating Windows 11 DPI-aware GDI candidate window styled after Vercel's Geist UI
 //! (true monochrome Light/Dark themes, modern CJK typography, SDF-antialiased pills, native DWM rounded border).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::{Once, OnceLock};
 
 use ime_ipc::config::{accent_highlight, CandidateLayout, HighlightStyle, ImeConfig, ThemeMode};
@@ -20,26 +21,54 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, HDC, HFONT, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, TEXTMETRICW, TRANSPARENT,
+    FF_SWISS, HDC, HFONT, HMONITOR, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
+    GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_UNAWARE,
+    MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetGUIThreadInfo, KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GUITHREADINFO, GWLP_USERDATA, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetGUIThreadInfo, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GUITHREADINFO, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
+use crate::debug_log::catch_panic;
 use crate::globals::dll_hinstance;
 use crate::guids::active_guids;
 
 const TOAST_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
+const STATUS_TIMER_ID: usize = 3;
 const CARET_BLINK_MS: u32 = 530;
+const TOAST_MS: u32 = 850;
+/// Messages longer than a mode label stay up longer.
+const TOAST_LONG_MS: u32 = 1500;
+const STATUS_TICK_MS: u32 = 1000;
+/// `WM_MOUSELEAVE` (declared in the `Win32_UI_Controls` feature, which this crate leaves off).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WHEEL_DELTA: i32 = 120;
+/// Unscaled metrics shared by the layout and the page packing.
+const ROW_PAD_X: i32 = 6;
+const ITEM_PAD_X: i32 = 9;
+const IDX_GAP: i32 = 5;
+const HORIZ_GAP: i32 = 3;
+/// Narrowest the window may be limited to (the vertical layout's minimum width).
+const MIN_MAX_WIDTH: i32 = 176;
+/// Status note: dot diameter and the gap after it.
+const NOTE_DOT: i32 = 6;
+const NOTE_DOT_GAP: i32 = 5;
 static REGISTER_CLASS_ONCE: Once = Once::new();
 static WINDOW_CLASS_NAME: OnceLock<String> = OnceLock::new();
 static DETECTED_CJK_FONT: OnceLock<String> = OnceLock::new();
@@ -76,14 +105,44 @@ pub struct CandidateViewState {
     pub candidates: Vec<String>,
     pub selected_in_page: usize,
     pub is_toast: bool,
+    /// Shown at the right of the header while typing cannot be converted (`服务未连接`,
+    /// `正在加载…`); empty when the service works.
+    pub status_note: String,
 }
 
-#[derive(Debug, Clone)]
+/// Mouse and timer events of the candidate window, handled by the text service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateEvent {
+    /// Left click on the `n`-th (0-based) candidate of the shown page.
+    Pick(usize),
+    /// Mouse wheel over the window: `true` = next page.
+    Page(bool),
+    /// About once a second while a status note is shown.
+    StatusTick,
+    /// A toast shown over the candidate list (`show_toast(.., true)`) expired.
+    ToastDone,
+}
+
+pub type CandidateEventHandler = Rc<dyn Fn(CandidateEvent)>;
+
 struct PanelRenderState {
     view: CandidateViewState,
     config: ImeConfig,
     draw_fallback_border: bool,
     caret_visible: Cell<bool>,
+    /// Scale the window was measured with: DPI of the monitor it was placed on / 96.
+    scale: Cell<f32>,
+    /// Candidate under the mouse, candidate the left button went down on, `WM_MOUSELEAVE` armed.
+    hover: Cell<Option<usize>>,
+    pressed: Cell<Option<usize>>,
+    tracking_leave: Cell<bool>,
+    /// Wheel movement not yet turned into a page step (high-resolution wheels).
+    wheel_rest: Cell<i32>,
+    /// Client rectangles of the painted candidates, for hit testing.
+    item_rects: RefCell<Vec<RECT>>,
+    /// The toast covers a candidate list that comes back when it expires.
+    toast_over_list: Cell<bool>,
+    on_event: RefCell<Option<CandidateEventHandler>>,
 }
 
 impl Default for PanelRenderState {
@@ -93,6 +152,14 @@ impl Default for PanelRenderState {
             config: ImeConfig::default(),
             draw_fallback_border: false,
             caret_visible: Cell::new(true),
+            scale: Cell::new(1.0),
+            hover: Cell::new(None),
+            pressed: Cell::new(None),
+            tracking_leave: Cell::new(false),
+            wheel_rest: Cell::new(0),
+            item_rects: RefCell::new(Vec::new()),
+            toast_over_list: Cell::new(false),
+            on_event: RefCell::new(None),
         }
     }
 }
@@ -391,6 +458,19 @@ pub struct CandidateWindow {
     hwnd: HWND,
     state: Box<PanelRenderState>,
     last_dwm_border: Option<u32>,
+    /// Last `paginate` input and result.
+    page_cache: Option<(PageCacheKey, Vec<usize>)>,
+}
+
+#[derive(PartialEq)]
+struct PageCacheKey {
+    candidates: Vec<String>,
+    page_size: usize,
+    max_w: i32,
+    scale_bits: u32,
+    font_size: i64,
+    weight: i64,
+    face: String,
 }
 
 impl CandidateWindow {
@@ -404,6 +484,7 @@ impl CandidateWindow {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst,
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
                 lpszClassName: PCWSTR(class_w.as_ptr()),
                 ..Default::default()
             };
@@ -460,12 +541,54 @@ impl CandidateWindow {
             hwnd,
             state,
             last_dwm_border: dwm_border_ok.then_some(border_colorref),
+            page_cache: None,
         })
     }
 
     pub fn set_config(&mut self, cfg: ImeConfig) {
         self.state.config = cfg;
         self.sync_dwm_border();
+    }
+
+    /// Receives clicks, wheel steps and timer ticks (see [`CandidateEvent`]).
+    pub fn set_event_handler(&mut self, handler: Option<CandidateEventHandler>) {
+        *self.state.on_event.borrow_mut() = handler;
+    }
+
+    /// Splits `candidates` into pages that fit the width of the monitor the window will show on
+    /// (horizontal layout; at most `page_size` and at least one per page). Returns the first
+    /// index of every page; `None` for the vertical layout, which keeps fixed pages.
+    pub fn paginate(
+        &mut self,
+        candidates: &[String],
+        page_size: usize,
+        caret_rect: Option<RECT>,
+    ) -> Option<Vec<usize>> {
+        if self.state.config.layout == CandidateLayout::Vertical || candidates.is_empty() {
+            return None;
+        }
+        let page_size = page_size.max(1);
+        let place = place_for(self.hwnd, caret_rect);
+        let px = |v: i32| ((v as f32) * place.scale).round() as i32;
+        let max_w = max_window_width(place.work, &px);
+        let cfg = &self.state.config;
+        let key = PageCacheKey {
+            candidates: candidates.to_vec(),
+            page_size,
+            max_w,
+            scale_bits: place.scale.to_bits(),
+            font_size: cfg.font_size as i64,
+            weight: cfg.selected_weight as i64,
+            face: resolve_font_face(cfg).to_owned(),
+        };
+        if let Some((cached, starts)) = &self.page_cache {
+            if *cached == key {
+                return Some(starts.clone());
+            }
+        }
+        let starts = measure_pages(self.hwnd, candidates, page_size, cfg, max_w, &px);
+        self.page_cache = Some((key, starts.clone()));
+        Some(starts)
     }
 
     fn sync_dwm_border(&mut self) {
@@ -491,7 +614,12 @@ impl CandidateWindow {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
         }
+        self.state.toast_over_list.set(false);
         self.state.caret_visible.set(true);
+        self.state.hover.set(None);
+        // Clicks wait for the next paint to lay out the new candidates.
+        self.state.pressed.set(None);
+        self.state.item_rects.borrow_mut().clear();
         self.sync_dwm_border();
         self.state.view = view;
         let state_ptr = (&*self.state as *const PanelRenderState) as isize;
@@ -499,12 +627,10 @@ impl CandidateWindow {
             set_window_user_data(self.hwnd, state_ptr);
         }
 
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let px = |v: i32| ((v as f32) * scale).round() as i32;
-
-        let (anchor_x, anchor_top, anchor_bottom, work) = monitor_work_rect(caret_rect, &px);
-        let max_win_w = (work.right - work.left - px(24)).max(px(320));
+        let place = place_for(self.hwnd, caret_rect);
+        self.state.scale.set(place.scale);
+        let px = |v: i32| ((v as f32) * place.scale).round() as i32;
+        let max_win_w = max_window_width(place.work, &px);
         let (win_w, win_h) = measure_window_size(
             self.hwnd,
             &self.state.view,
@@ -513,10 +639,10 @@ impl CandidateWindow {
             &px,
         );
         let (x, y) = compute_window_pos_in_work(
-            anchor_x,
-            anchor_top,
-            anchor_bottom,
-            work,
+            place.anchor_x,
+            place.anchor_top,
+            place.anchor_bottom,
+            place.work,
             win_w,
             win_h,
             &px,
@@ -530,7 +656,7 @@ impl CandidateWindow {
                 y,
                 win_w,
                 win_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                show_flags(),
             );
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             if self.state.config.show_preedit_caret && !self.state.view.preedit.is_empty() {
@@ -538,15 +664,31 @@ impl CandidateWindow {
             } else {
                 let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
             }
+            if self.state.view.status_note.is_empty() {
+                let _ = KillTimer(Some(self.hwnd), STATUS_TIMER_ID);
+            } else {
+                let _ = SetTimer(Some(self.hwnd), STATUS_TIMER_ID, STATUS_TICK_MS, None);
+            }
         }
     }
 
     pub fn show_mode_toast(&mut self, label: &str, caret_rect: Option<RECT>) {
+        self.show_toast(label, caret_rect, false);
+    }
+
+    /// Shows `label` as a toast near the caret. With `over_list` it covers the candidate list
+    /// for a moment and [`CandidateEvent::ToastDone`] then asks for the list back.
+    pub fn show_toast(&mut self, label: &str, caret_rect: Option<RECT>, over_list: bool) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
             let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), STATUS_TIMER_ID);
         }
         self.sync_dwm_border();
+        self.state.toast_over_list.set(over_list);
+        self.state.hover.set(None);
+        self.state.pressed.set(None);
+        self.state.item_rects.borrow_mut().clear();
         self.state.view = CandidateViewState {
             preedit: label.to_owned(),
             is_toast: true,
@@ -557,21 +699,24 @@ impl CandidateWindow {
             set_window_user_data(self.hwnd, state_ptr);
         }
 
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let px = |v: i32| ((v as f32) * scale).round() as i32;
-
-        let (anchor_x, anchor_top, anchor_bottom, work) = monitor_work_rect(caret_rect, &px);
+        let place = place_for(self.hwnd, caret_rect);
+        self.state.scale.set(place.scale);
+        let px = |v: i32| ((v as f32) * place.scale).round() as i32;
         let (win_w, win_h) = measure_toast_size(self.hwnd, label, &self.state.config, &px);
         let (x, y) = compute_window_pos_in_work(
-            anchor_x,
-            anchor_top,
-            anchor_bottom,
-            work,
+            place.anchor_x,
+            place.anchor_top,
+            place.anchor_bottom,
+            place.work,
             win_w,
             win_h,
             &px,
         );
+        let toast_ms = if label.chars().count() > 3 {
+            TOAST_LONG_MS
+        } else {
+            TOAST_MS
+        };
 
         unsafe {
             let _ = SetWindowPos(
@@ -581,10 +726,10 @@ impl CandidateWindow {
                 y,
                 win_w,
                 win_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                show_flags(),
             );
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-            let _ = SetTimer(Some(self.hwnd), TOAST_TIMER_ID, 850, None);
+            let _ = SetTimer(Some(self.hwnd), TOAST_TIMER_ID, toast_ms, None);
         }
     }
 
@@ -592,8 +737,15 @@ impl CandidateWindow {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
             let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), STATUS_TIMER_ID);
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.state.toast_over_list.set(false);
+        self.state.hover.set(None);
+        self.state.pressed.set(None);
     }
 }
 
@@ -602,6 +754,7 @@ impl Drop for CandidateWindow {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TOAST_TIMER_ID);
             let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), STATUS_TIMER_ID);
             set_window_user_data(self.hwnd, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -666,6 +819,7 @@ struct PanelLayout {
     idx_gap: i32,
     preedit_w: i32,
     page_w: i32,
+    note_w: i32,
     badge_w: i32,
     badge_h: i32,
     badge_gap: i32,
@@ -688,14 +842,14 @@ unsafe fn compute_panel_layout(
     let header_h = px((base_sz + 7).max(22));
     let header_bottom_pad = px(6);
     let div_y = header_top + header_h + header_bottom_pad;
-    let row_pad_x = px(6);
+    let row_pad_x = px(ROW_PAD_X);
     let row_pad_top = px(6);
     let row_pad_bottom = px(6);
     let row_y = div_y + 1 + row_pad_top;
     let row_h = px((base_sz + 13).max(27));
-    let item_pad_x = px(9);
-    let idx_gap = px(5);
-    let horiz_gap = px(3);
+    let item_pad_x = px(ITEM_PAD_X);
+    let idx_gap = px(IDX_GAP);
+    let horiz_gap = px(HORIZ_GAP);
     let vert_gap = px(2);
 
     let badge_h = px((base_sz + 4).clamp(18, 24));
@@ -706,6 +860,11 @@ unsafe fn compute_panel_layout(
 
     SelectObject(hdc, fonts.meta.into());
     let page_w = text_width(hdc, &state.page_text);
+    let note_w = if state.status_note.is_empty() {
+        0
+    } else {
+        px(NOTE_DOT) + px(NOTE_DOT_GAP) + text_width(hdc, &state.status_note)
+    };
 
     let badge_w = if state.mode_label.is_empty() {
         0
@@ -714,11 +873,9 @@ unsafe fn compute_panel_layout(
         (text_width(hdc, &state.mode_label) + px(10)).max(px(21))
     };
 
-    let right_meta_w = if page_w > 0 && badge_w > 0 {
-        page_w + badge_gap + badge_w
-    } else {
-        page_w + badge_w
-    };
+    let meta_parts = [note_w, page_w, badge_w];
+    let meta_gaps = meta_parts.iter().filter(|w| **w > 0).count().saturating_sub(1) as i32;
+    let right_meta_w = meta_parts.iter().sum::<i32>() + badge_gap * meta_gaps;
     let caret_extra = if cfg.show_preedit_caret && !state.preedit.is_empty() {
         px(6)
     } else {
@@ -726,7 +883,7 @@ unsafe fn compute_panel_layout(
     };
     let header_content_w = preedit_w + caret_extra + px(14) + right_meta_w;
     let header_total_w = header_content_w + header_pad_x * 2;
-    let max_w = max_win_w.clamp(px(320), px(960));
+    let max_w = max_win_w.max(px(MIN_MAX_WIDTH));
 
     let mut items = Vec::with_capacity(state.candidates.len());
     let (win_w, win_h) = if cfg.layout == CandidateLayout::Vertical && !state.candidates.is_empty()
@@ -807,6 +964,7 @@ unsafe fn compute_panel_layout(
         idx_gap,
         preedit_w,
         page_w,
+        note_w,
         badge_w,
         badge_h,
         badge_gap,
@@ -838,7 +996,7 @@ fn measure_window_size(
     let header_top = px(6);
     let header_h = px((base_sz + 7).max(22));
     let row_h = px((base_sz + 13).max(27));
-    let win_w = px(156).min(max_win_w.clamp(px(320), px(960)));
+    let win_w = px(156).min(max_win_w.max(px(MIN_MAX_WIDTH)));
     let win_h = if state.candidates.is_empty() {
         header_top * 2 + header_h
     } else {
@@ -902,7 +1060,7 @@ fn gui_caret_anchor(margin: i32, fallback_h: i32) -> Option<(i32, i32, i32)> {
 fn monitor_work_rect(
     caret_rect: Option<RECT>,
     px: &impl Fn(i32) -> i32,
-) -> (i32, i32, i32, RECT) {
+) -> (i32, i32, i32, RECT, HMONITOR) {
     let margin = px(6);
     let (anchor_x, anchor_top, anchor_bottom) = match caret_rect {
         Some(rc) => (rc.left, rc.top, rc.bottom + margin),
@@ -942,7 +1100,183 @@ fn monitor_work_rect(
             bottom: 1080,
         }
     };
-    (anchor_x, anchor_top, anchor_bottom, work)
+    (anchor_x, anchor_top, anchor_bottom, work, hmon)
+}
+
+/// Where the window goes for `caret_rect`, and the DPI scale to draw it with there.
+struct Placement {
+    anchor_x: i32,
+    anchor_top: i32,
+    anchor_bottom: i32,
+    work: RECT,
+    scale: f32,
+}
+
+fn place_for(hwnd: HWND, caret_rect: Option<RECT>) -> Placement {
+    let current = window_scale(hwnd);
+    let cpx = |v: i32| ((v as f32) * current).round() as i32;
+    let (anchor_x, anchor_top, anchor_bottom, work, hmon) = monitor_work_rect(caret_rect, &cpx);
+    Placement {
+        anchor_x,
+        anchor_top,
+        anchor_bottom,
+        work,
+        scale: target_scale(hwnd, hmon, current),
+    }
+}
+
+fn window_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+/// Scale for drawing on monitor `hmon`. A per-monitor-aware window uses that monitor's DPI (it
+/// may be moving there from a monitor with another DPI); a system-aware window keeps the system
+/// DPI and a DPI-unaware one 96, which Windows then stretches.
+fn target_scale(hwnd: HWND, hmon: HMONITOR, current: f32) -> f32 {
+    let awareness =
+        unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) };
+    if awareness == DPI_AWARENESS_UNAWARE {
+        return 1.0;
+    }
+    if awareness == DPI_AWARENESS_PER_MONITOR_AWARE && !hmon.is_invalid() {
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+            && dpi_x != 0
+        {
+            return dpi_x as f32 / 96.0;
+        }
+    }
+    current
+}
+
+/// Widest the window may get on a monitor with work area `work`.
+fn max_window_width(work: RECT, px: &impl Fn(i32) -> i32) -> i32 {
+    (work.right - work.left - px(24)).max(px(MIN_MAX_WIDTH))
+}
+
+/// Tests lay out and paint the window but never show it on the desktop.
+fn show_flags() -> SET_WINDOW_POS_FLAGS {
+    if cfg!(test) {
+        SWP_NOACTIVATE
+    } else {
+        SWP_NOACTIVATE | SWP_SHOWWINDOW
+    }
+}
+
+/// Measures `candidates` like the horizontal `compute_panel_layout` and packs them into pages
+/// no wider than `max_w`.
+fn measure_pages(
+    hwnd: HWND,
+    candidates: &[String],
+    page_size: usize,
+    cfg: &ImeConfig,
+    max_w: i32,
+    px: &impl Fn(i32) -> i32,
+) -> Vec<usize> {
+    let (idx_w, cand_w) = unsafe {
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return (0..candidates.len()).step_by(page_size).collect();
+        }
+        let fonts = PanelFonts::create(cfg, px);
+        let old = SelectObject(hdc, fonts.index.into());
+        let idx_w: Vec<i32> = (1..=page_size)
+            .map(|i| text_width(hdc, &i.to_string()))
+            .collect();
+        SelectObject(hdc, fonts.cand_sel.into());
+        let cand_w: Vec<i32> = candidates.iter().map(|c| text_width(hdc, c)).collect();
+        SelectObject(hdc, old);
+        fonts.destroy();
+        ReleaseDC(Some(hwnd), hdc);
+        (idx_w, cand_w)
+    };
+    pack_pages(
+        &cand_w,
+        &idx_w,
+        page_size,
+        max_w - px(ROW_PAD_X) * 2,
+        px(ITEM_PAD_X) * 2 + px(IDX_GAP),
+        px(HORIZ_GAP),
+    )
+}
+
+/// Greedy page packing: item `i` on page position `j` is `fixed + idx_w[j] + cand_w[i]` wide,
+/// items sit `gap` apart and a row holds at most `avail`. Every page gets at least one item and
+/// at most `page_size`. Returns the first index of every page.
+fn pack_pages(
+    cand_w: &[i32],
+    idx_w: &[i32],
+    page_size: usize,
+    avail: i32,
+    fixed: i32,
+    gap: i32,
+) -> Vec<usize> {
+    let label = |j: usize| idx_w.get(j).or(idx_w.last()).copied().unwrap_or(0);
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < cand_w.len() {
+        starts.push(i);
+        let mut row = fixed + label(0) + cand_w[i];
+        let mut n = 1;
+        i += 1;
+        while i < cand_w.len() && n < page_size {
+            let w = fixed + label(n) + cand_w[i];
+            if row + gap + w > avail {
+                break;
+            }
+            row += gap + w;
+            n += 1;
+            i += 1;
+        }
+    }
+    starts
+}
+
+fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Rgb(lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2))
+}
+
+/// Amber dot of the status note, toned for light or dark panels.
+fn note_dot_color(bg: Rgb) -> Rgb {
+    if bg.0 as u32 + bg.1 as u32 + bg.2 as u32 > 384 {
+        Rgb(0xD9, 0x77, 0x06)
+    } else {
+        Rgb(0xF5, 0xA5, 0x24)
+    }
+}
+
+/// The window's render state (owned by its `CandidateWindow`, which clears the pointer before
+/// destroying the window). Never keep it across `fire_event`: the handler may update the window.
+unsafe fn panel_ref<'a>(hwnd: HWND) -> Option<&'a PanelRenderState> {
+    (get_window_user_data(hwnd) as *const PanelRenderState).as_ref()
+}
+
+unsafe fn fire_event(hwnd: HWND, event: CandidateEvent) {
+    let handler = panel_ref(hwnd).and_then(|p| p.on_event.borrow().clone());
+    if let Some(handler) = handler {
+        handler(event);
+    }
+}
+
+/// Candidate (index on the page) under the client point in `lparam`.
+fn hit_test(panel: &PanelRenderState, lparam: LPARAM) -> Option<usize> {
+    if panel.view.is_toast {
+        return None;
+    }
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    panel
+        .item_rects
+        .borrow()
+        .iter()
+        .take(panel.view.candidates.len())
+        .position(|rc| x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom)
 }
 
 fn compute_window_pos_in_work(
@@ -1119,6 +1453,16 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A panic must not unwind into the host's message loop: the message then gets the default
+    // handling.
+    catch_panic(
+        "candidate window",
+        || DefWindowProcW(hwnd, msg, wparam, lparam),
+        || wnd_proc_inner(hwnd, msg, wparam, lparam),
+    )
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -1131,10 +1475,112 @@ unsafe extern "system" fn wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        // Clicks never take the focus from the document.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Every show re-measures the window for its monitor; keep the size it was given.
+        WM_DPICHANGED => LRESULT(0),
+        WM_MOUSEMOVE => {
+            if let Some(panel) = panel_ref(hwnd) {
+                if !panel.tracking_leave.get() {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    panel.tracking_leave.set(TrackMouseEvent(&mut tme).is_ok());
+                }
+                let hit = hit_test(panel, lparam);
+                if hit != panel.hover.get() {
+                    panel.hover.set(hit);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Some(panel) = panel_ref(hwnd) {
+                panel.tracking_leave.set(false);
+                if panel.hover.take().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(panel) = panel_ref(hwnd) {
+                let hit = hit_test(panel, lparam);
+                panel.pressed.set(hit);
+                if hit.is_some() {
+                    let _ = SetCapture(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            // A click is press and release on the same candidate.
+            let picked = panel_ref(hwnd).and_then(|panel| {
+                panel
+                    .pressed
+                    .take()
+                    .filter(|&down| hit_test(panel, lparam) == Some(down))
+            });
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            if let Some(index) = picked {
+                fire_event(hwnd, CandidateEvent::Pick(index));
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(panel) = panel_ref(hwnd) {
+                panel.pressed.set(None);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let mut steps = Vec::new();
+            if let Some(panel) = panel_ref(hwnd) {
+                if !panel.view.is_toast && !panel.view.candidates.is_empty() {
+                    let mut rest = panel.wheel_rest.get() + delta;
+                    while rest >= WHEEL_DELTA {
+                        steps.push(false);
+                        rest -= WHEEL_DELTA;
+                    }
+                    while rest <= -WHEEL_DELTA {
+                        steps.push(true);
+                        rest += WHEEL_DELTA;
+                    }
+                    panel.wheel_rest.set(rest);
+                }
+            }
+            for next_page in steps {
+                fire_event(hwnd, CandidateEvent::Page(next_page));
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TOAST_TIMER_ID {
                 let _ = KillTimer(Some(hwnd), TOAST_TIMER_ID);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let restore = panel_ref(hwnd).is_some_and(|p| p.toast_over_list.replace(false));
+                if restore {
+                    fire_event(hwnd, CandidateEvent::ToastDone);
+                }
+                // Hide unless the handler brought the candidate list back.
+                if panel_ref(hwnd).is_none_or(|p| p.view.is_toast) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            } else if wparam.0 == STATUS_TIMER_ID {
+                let active = panel_ref(hwnd)
+                    .is_some_and(|p| !p.view.is_toast && !p.view.status_note.is_empty())
+                    && IsWindowVisible(hwnd).as_bool();
+                if active {
+                    fire_event(hwnd, CandidateEvent::StatusTick);
+                } else {
+                    let _ = KillTimer(Some(hwnd), STATUS_TIMER_ID);
+                }
             } else if wparam.0 == CARET_TIMER_ID {
                 let ptr = get_window_user_data(hwnd) as *const PanelRenderState;
                 if !ptr.is_null() {
@@ -1162,8 +1608,8 @@ unsafe fn paint_candidate_panel(hwnd: HWND, hdc: HDC, panel: &PanelRenderState) 
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
-    let dpi = GetDpiForWindow(hwnd);
-    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    // Paint with the scale the window was measured with (the DPI of its monitor).
+    let scale = panel.scale.get();
     let pal = palette_for(&panel.config);
 
     let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -1235,6 +1681,7 @@ unsafe fn render_panel_into_surface(
     let old_font = SelectObject(mem_dc, fonts.preedit.into());
 
     if state.is_toast {
+        panel.item_rects.borrow_mut().clear();
         let _ = GdiFlush();
         SelectObject(mem_dc, fonts.toast.into());
         SetTextColor(mem_dc, pal.toast_fg.to_colorref());
@@ -1255,6 +1702,16 @@ unsafe fn render_panel_into_surface(
         }
     } else {
         let layout = compute_panel_layout(mem_dc, state, cfg, w, &fonts, &px);
+        *panel.item_rects.borrow_mut() = layout
+            .items
+            .iter()
+            .map(|it| RECT {
+                left: it.x0,
+                top: it.y0,
+                right: it.x1.min(w),
+                bottom: it.y1,
+            })
+            .collect();
 
         // 1. Pre-draw vector geometry into the 32bpp DIB before ClearType text.
         // Header mode <Kbd> badge pill (right-aligned)
@@ -1283,16 +1740,46 @@ unsafe fn render_panel_into_surface(
             );
         }
 
-        // Subtle vertical preedit cursor bar right after preedit text
-        let meta_left = if layout.badge_w > 0 && layout.page_w > 0 {
-            badge_x0 - layout.badge_gap - layout.page_w
-        } else if layout.badge_w > 0 {
-            badge_x0
-        } else if layout.page_w > 0 {
-            w - layout.header_pad_x - layout.page_w
+        // Right-aligned header meta, right to left: mode badge, page text, status note.
+        let page_right = if layout.badge_w > 0 {
+            badge_x0 - layout.badge_gap
         } else {
             w - layout.header_pad_x
         };
+        let note_right = if layout.page_w > 0 {
+            page_right - layout.page_w - layout.badge_gap
+        } else {
+            page_right
+        };
+        let note_left = note_right - layout.note_w;
+        let meta_left = if layout.note_w > 0 {
+            note_left
+        } else if layout.page_w > 0 {
+            page_right - layout.page_w
+        } else if layout.badge_w > 0 {
+            badge_x0
+        } else {
+            w - layout.header_pad_x
+        };
+        let show_note = layout.note_w > 0 && note_left >= layout.header_pad_x;
+        if show_note {
+            let d = px(NOTE_DOT);
+            let dot_y0 = layout.header_top + (layout.header_h - d) / 2;
+            draw_aa_rounded_rect(
+                pixels,
+                w,
+                h,
+                note_left,
+                dot_y0,
+                note_left + d,
+                dot_y0 + d,
+                d as f32 / 2.0,
+                note_dot_color(pal.bg),
+                None,
+            );
+        }
+
+        // Subtle vertical preedit cursor bar right after preedit text
         let pre_right = (meta_left - px(8)).max(layout.header_pad_x);
         if cfg.show_preedit_caret
             && panel.caret_visible.get()
@@ -1323,6 +1810,27 @@ unsafe fn render_panel_into_surface(
             let div_x1 = if panel.draw_fallback_border { w - 1 } else { w };
             fill_rect_px(pixels, w, h, div_x0, layout.div_y, div_x1, layout.div_y + 1, pal.divider);
 
+            if let Some(hovered) = panel
+                .hover
+                .get()
+                .filter(|&i| i != state.selected_in_page)
+                .and_then(|i| layout.items.get(i))
+            {
+                if hovered.x0 < max_cand_right {
+                    draw_aa_rounded_rect(
+                        pixels,
+                        w,
+                        h,
+                        hovered.x0,
+                        hovered.y0,
+                        hovered.x1.min(max_cand_right),
+                        hovered.y1,
+                        6.0 * scale,
+                        mix_rgb(pal.bg, pal.sel_bg, 0.6),
+                        None,
+                    );
+                }
+            }
             if let Some(sel_item) = layout.items.get(state.selected_in_page) {
                 if sel_item.x0 < max_cand_right {
                     let sel_x1 = sel_item.x1.min(max_cand_right);
@@ -1384,6 +1892,26 @@ unsafe fn render_panel_into_surface(
                     &mut page_w_utf16,
                     &mut page_rc,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        if show_note {
+            SelectObject(mem_dc, fonts.meta.into());
+            SetTextColor(mem_dc, pal.muted.to_colorref());
+            let mut note_utf16: Vec<u16> = state.status_note.encode_utf16().collect();
+            let mut note_rc = RECT {
+                left: note_left + px(NOTE_DOT) + px(NOTE_DOT_GAP),
+                top: layout.header_top,
+                right: note_right,
+                bottom: layout.header_top + layout.header_h,
+            };
+            if note_rc.right > note_rc.left {
+                DrawTextW(
+                    mem_dc,
+                    &mut note_utf16,
+                    &mut note_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
         }
@@ -1484,6 +2012,18 @@ unsafe fn render_panel_into_surface(
 mod tests {
     use super::*;
 
+    fn view(cands: &[&str]) -> CandidateViewState {
+        CandidateViewState {
+            preedit: "nihao".into(),
+            mode_label: "中".into(),
+            page_text: "1/2".into(),
+            candidates: cands.iter().map(|c| c.to_string()).collect(),
+            selected_in_page: 0,
+            is_toast: false,
+            status_note: String::new(),
+        }
+    }
+
     #[test]
     fn horizontal_and_vertical_layout_measure_properly() {
         let mut wnd = CandidateWindow::new().unwrap();
@@ -1492,28 +2032,8 @@ mod tests {
         let mut cfg_v = ImeConfig::default();
         cfg_v.layout = CandidateLayout::Vertical;
 
-        let view_two = CandidateViewState {
-            preedit: "nihao".into(),
-            mode_label: "中".into(),
-            page_text: "1/2".into(),
-            candidates: vec!["你好".into(), "拟好".into()],
-            selected_in_page: 0,
-            is_toast: false,
-        };
-        let view_five = CandidateViewState {
-            preedit: "nihao".into(),
-            mode_label: "中".into(),
-            page_text: "1/2".into(),
-            candidates: vec![
-                "你好".into(),
-                "拟好".into(),
-                "霓好".into(),
-                "尼好".into(),
-                "泥好".into(),
-            ],
-            selected_in_page: 0,
-            is_toast: false,
-        };
+        let view_two = view(&["你好", "拟好"]);
+        let view_five = view(&["你好", "拟好", "霓好", "尼好", "泥好"]);
 
         let (w2, h2) = measure_window_size(wnd.hwnd, &view_two, &cfg_h, 960, &px);
         let (w5, h5) = measure_window_size(wnd.hwnd, &view_five, &cfg_h, 960, &px);
@@ -1525,12 +2045,109 @@ mod tests {
         assert!(vh > vw);
         assert!(vh > h5);
 
+        // A status note widens the header, not the rows.
+        let mut noted = view_two.clone();
+        noted.status_note = "服务未连接".into();
+        let (wn, hn) = measure_window_size(wnd.hwnd, &noted, &cfg_h, 960, &px);
+        assert!(wn > w2);
+        assert_eq!(hn, h2);
+
+        // Tests never show the window (see `show_flags`), they only run the code paths.
         wnd.set_config(cfg_h);
         wnd.update_and_show(view_five.clone(), None);
         let mut view_sel = view_five;
         view_sel.selected_in_page = 3;
         wnd.update_and_show(view_sel, None);
+        wnd.update_and_show(noted, None);
         wnd.show_mode_toast("英", None);
+        wnd.show_toast("已删除学习记录", None, true);
+        assert!(wnd.state.toast_over_list.get());
+        wnd.hide();
+        assert!(!wnd.state.toast_over_list.get());
+        assert!(!unsafe { IsWindowVisible(wnd.hwnd) }.as_bool());
+    }
+
+    #[test]
+    fn pages_pack_to_width_and_page_size() {
+        // Items of 4 + 2 + 10 = 16 in rows of 40 with gaps of 1: two per page.
+        assert_eq!(pack_pages(&[10; 5], &[2; 5], 5, 40, 4, 1), vec![0, 2, 4]);
+        // The page size still caps a wide row.
+        assert_eq!(pack_pages(&[1; 5], &[1; 3], 3, 1000, 1, 1), vec![0, 3]);
+        // A candidate wider than the row gets a page of its own.
+        assert_eq!(pack_pages(&[100, 5, 5], &[1; 3], 3, 40, 1, 1), vec![0, 1]);
+        assert!(pack_pages(&[], &[1; 3], 3, 40, 1, 1).is_empty());
+    }
+
+    #[test]
+    fn paginate_fits_the_monitor_and_is_cached() {
+        let mut wnd = CandidateWindow::new().unwrap();
+        let short: Vec<String> = (0..20).map(|i| format!("词{i}")).collect();
+        let starts = wnd.paginate(&short, 9, None).expect("horizontal layout packs pages");
+        assert_eq!(starts[0], 0);
+        assert!(starts.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 9));
+        assert_eq!(wnd.paginate(&short, 9, None), Some(starts));
+        // Candidates wider than any monitor get a page each and stay selectable.
+        let long: Vec<String> = (0..6)
+            .map(|i| format!("{i}{}", "很长的候选词".repeat(60)))
+            .collect();
+        assert_eq!(wnd.paginate(&long, 9, None), Some((0..6).collect()));
+        wnd.set_config(ImeConfig {
+            layout: CandidateLayout::Vertical,
+            ..Default::default()
+        });
+        assert_eq!(wnd.paginate(&short, 9, None), None);
+    }
+
+    #[test]
+    fn mouse_clicks_wheel_and_activation_are_reported() {
+        let mut wnd = CandidateWindow::new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        wnd.set_event_handler(Some(Rc::new(move |ev| sink.borrow_mut().push(ev))));
+        wnd.update_and_show(view(&["你好", "拟好"]), None);
+        // Nothing is painted while hidden: give the hit test known rectangles.
+        *wnd.state.item_rects.borrow_mut() = vec![
+            RECT {
+                left: 0,
+                top: 0,
+                right: 50,
+                bottom: 20,
+            },
+            RECT {
+                left: 60,
+                top: 0,
+                right: 110,
+                bottom: 20,
+            },
+        ];
+        let at = |x: i32, y: i32| LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+        let wheel = |delta: i32| WPARAM((delta as u16 as usize) << 16);
+        unsafe {
+            let activate = wnd_proc(wnd.hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0));
+            assert_eq!(activate.0, MA_NOACTIVATE as isize);
+            wnd_proc(wnd.hwnd, WM_MOUSEMOVE, WPARAM(0), at(70, 5));
+            assert_eq!(wnd.state.hover.get(), Some(1));
+            // Press on one candidate and release on another: no pick.
+            wnd_proc(wnd.hwnd, WM_LBUTTONDOWN, WPARAM(1), at(10, 5));
+            wnd_proc(wnd.hwnd, WM_LBUTTONUP, WPARAM(0), at(70, 5));
+            // Press and release on the second one: pick it.
+            wnd_proc(wnd.hwnd, WM_LBUTTONDOWN, WPARAM(1), at(70, 5));
+            wnd_proc(wnd.hwnd, WM_LBUTTONUP, WPARAM(0), at(72, 6));
+            // One notch down, then two half notches up.
+            wnd_proc(wnd.hwnd, WM_MOUSEWHEEL, wheel(-120), LPARAM(0));
+            wnd_proc(wnd.hwnd, WM_MOUSEWHEEL, wheel(60), LPARAM(0));
+            wnd_proc(wnd.hwnd, WM_MOUSEWHEEL, wheel(60), LPARAM(0));
+            wnd_proc(wnd.hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        }
+        assert_eq!(wnd.state.hover.get(), None);
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                CandidateEvent::Pick(1),
+                CandidateEvent::Page(true),
+                CandidateEvent::Page(false)
+            ]
+        );
         wnd.hide();
     }
 
@@ -1540,5 +2157,6 @@ mod tests {
         assert_eq!(c.to_colorref().0, 0x0056_3412);
         assert_eq!(c.to_bgra(), 0xFF12_3456);
         assert!(!detect_best_cjk_font().is_empty());
+        assert_eq!(mix_rgb(Rgb(0, 0, 0), Rgb(200, 100, 50), 0.5), Rgb(100, 50, 25));
     }
 }

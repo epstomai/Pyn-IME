@@ -48,6 +48,7 @@ ID_PREFIX = {
     "precedence": "pre",
     "general": "gen",
     "modern_orthography": "mod",
+    "typing_habits": "th",
 }
 
 
@@ -150,13 +151,18 @@ def load_hand_cases(path: Path) -> list[dict]:
                     forced = FUNCTION_READINGS.get(text[index])
                     if forced:
                         syllables[index] = forced
-            cases.append(make_case(
+            case = make_case(
                 attrs["suite"], text, syllables,
                 context=context_segments(context_text.strip()),
                 focus=focus, gate=attrs.get("gate") == "1",
                 tags=attrs.get("tags", "").split(","),
                 keys=keys_override,
-            ))
+            )
+            # Optional report group, and the engine feature a case needs ("fuzzy" / "typo").
+            for field in ("group", "requires"):
+                if attrs.get(field):
+                    case[field] = attrs[field]
+            cases.append(case)
         except Exception as error:
             raise SystemExit(f"{path.name}:{number}: {error}: {raw}")
     return cases
@@ -366,6 +372,8 @@ def main() -> None:
     parser.add_argument("--tatoeba", type=Path)
     parser.add_argument("--review", action="store_true",
                         help="list hand-written cases with risky polyphones")
+    parser.add_argument("--suites", nargs="*",
+                        help="only (re)write these suites, e.g. --suites typing_habits")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     jieba.setLogLevel(60)
@@ -382,11 +390,20 @@ def main() -> None:
     modern_src = SRC / "modern_orthography.txt"
     if modern_src.exists():
         suites["modern_orthography"] = load_hand_cases(modern_src)
+    habits_src = SRC / "typing_habits.txt"
+    if habits_src.exists():
+        suites["typing_habits"] = load_hand_cases(habits_src)
     if args.tatoeba:
         suites["general"] = build_general(args.tatoeba)
     for name in ("incremental", "precedence", "general"):
         if name in suites:
             suites[name] = first_of_each(suites[name])
+
+    if args.suites:
+        unknown = set(args.suites) - set(suites)
+        if unknown:
+            raise SystemExit(f"unknown suites: {sorted(unknown)}")
+        suites = {name: cases for name, cases in suites.items() if name in args.suites}
 
     problems = []
     for name, cases in suites.items():

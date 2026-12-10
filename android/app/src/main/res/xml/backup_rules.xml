@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older. Backed up: settings, learned words and custom phrases. Not backed up:
+     the extracted models (extracted again from the APK), clipboard history and caches. -->
+<full-backup-content>
+    <include domain="sharedpref" path="pyn_ime_prefs.xml" />
+    <include domain="file" path="user_dict.tsv" />
+    <include domain="file" path="custom_phrases.txt" />
+</full-backup-content>

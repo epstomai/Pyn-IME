@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::pinyin::{
     pack_exact, pack_initials, syllable_first_letter, syllable_matches_digraph,
@@ -233,6 +234,9 @@ pub struct Model {
     protected_fn_mask: Vec<u8>,
     cs_ai_boost: Vec<f32>,
     user_oov_unigram_logp: f32,
+    /// Sorted `pack_exact` keys of every proper prefix (2+ syllables) of a lexicon reading; built
+    /// on first use (fuzzy pinyin / typo correction only).
+    exact_prefixes: OnceLock<Vec<u64>>,
 }
 
 impl Model {
@@ -382,7 +386,45 @@ impl Model {
             protected_fn_mask,
             cs_ai_boost,
             user_oov_unigram_logp,
+            exact_prefixes: OnceLock::new(),
         }
+    }
+
+    /// Whether some lexicon reading is longer than `syls` and starts with it, i.e. whether an
+    /// exact-syllable span can still grow into a word. One syllable is always assumed to.
+    pub fn has_exact_continuation(&self, syls: &[SyllableId]) -> bool {
+        match syls.len() {
+            0 | 1 => true,
+            2..=5 => pack_exact(syls).is_some_and(|key| {
+                self.exact_prefixes
+                    .get_or_init(|| self.build_exact_prefixes())
+                    .binary_search(&key)
+                    .is_ok()
+            }),
+            _ => false,
+        }
+    }
+
+    fn build_exact_prefixes(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut syls = [0 as SyllableId; 6];
+        for &key in &self.exact.keys {
+            let len = ((key >> 54) & 0x7) as usize;
+            if !(3..=6).contains(&len) {
+                continue;
+            }
+            for (i, slot) in syls.iter_mut().enumerate().take(len) {
+                *slot = ((key >> (i * 9)) & 0x1ff) as SyllableId;
+            }
+            for plen in 2..len {
+                if let Some(prefix) = pack_exact(&syls[..plen]) {
+                    out.push(prefix);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     #[inline]

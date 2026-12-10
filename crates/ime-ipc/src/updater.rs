@@ -34,7 +34,13 @@ use crate::pipe::to_wide_null;
 
 pub const GITHUB_OWNER: &str = "epstomai";
 pub const GITHUB_REPO: &str = "Pyn-IME";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version baked into this build. Release packaging sets `PYN_RELEASE_VERSION`: the `vX.Y.Z` tag of
+/// a formal release, or `X.Y.Z+dev.N` for CI builds of main (build metadata, so they compare equal
+/// to `X.Y.Z`). Update checks thus compare against the version users actually installed.
+pub const CURRENT_VERSION: &str = match option_env!("PYN_RELEASE_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/epstomai/Pyn-IME/releases/latest";
 pub const RELEASES_PAGE_URL: &str =
@@ -357,6 +363,31 @@ pub fn default_update_state_path() -> PathBuf {
 
 pub fn default_updates_dir() -> PathBuf {
     pyn_data_dir().join("updates")
+}
+
+/// Transcript of the last `run_update.ps1` run, kept in the update cache for troubleshooting.
+pub const UPDATE_LOG_NAME: &str = "update.log";
+
+/// Deletes everything in the update cache except the entries named in `keep` (case-insensitive).
+/// Each update downloads a ~100 MB installer zip and extracts it; without pruning, failed or
+/// interrupted updates would leave those behind forever.
+pub fn prune_update_cache(updates_dir: &Path, keep: &[&str]) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if keep.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+    }
 }
 
 pub fn resolve_install_dir(current_exe: Option<&Path>) -> PathBuf {
@@ -813,6 +844,8 @@ where
     let updates_dir = default_updates_dir();
     std::fs::create_dir_all(&updates_dir)
         .map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
+    // Drop installers and extracted copies left behind by earlier (failed or interrupted) updates.
+    prune_update_cache(&updates_dir, &[name, UPDATE_LOG_NAME]);
     let zip_path = updates_dir.join(name);
 
     download_file_https(url, &zip_path, release.windows_zip_size, on_progress)?;
@@ -824,6 +857,63 @@ where
 #[cfg(windows)]
 fn ps_single_quoted(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
+}
+
+/// `run_update.ps1`: waits for the caller to exit, extracts the release zip and runs its
+/// `install.ps1`, then always deletes the zip and the extracted copy. With `-NoPause`, install.ps1
+/// asks for admin rights itself, waits for the elevated run and returns its exit code; install
+/// errors are shown in the installer's own window, so only extraction failures need a popup here.
+#[cfg(windows)]
+const UPDATE_SCRIPT_TEMPLATE: &str = r#"$ErrorActionPreference = 'Stop'
+$waitPid = @@WAIT_PID@@
+for ($i = 0; $i -lt 50; $i++) {
+    if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 100
+}
+$zip = '@@ZIP@@'
+$staging = '@@STAGING@@'
+$targetDir = '@@TARGET@@'
+try { Start-Transcript -LiteralPath '@@LOG@@' -Force | Out-Null } catch { }
+$code = 1
+try {
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force
+    $installer = Get-ChildItem -LiteralPath $staging -Filter 'install.ps1' -Recurse -File | Select-Object -First 1
+    if (-not $installer) { throw '更新包中缺少 install.ps1' }
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $ps -NoProfile -ExecutionPolicy Bypass -File $installer.FullName -Dir $targetDir -NoPause
+    $code = $LASTEXITCODE
+    Write-Host "install.ps1 exit code: $code"
+} catch {
+    Write-Host "update failed: $($_.Exception.Message)"
+    try {
+        $msg = "自动更新没能完成：$($_.Exception.Message)`n`n可以到 @@PAGE@@ 下载安装包手动安装。"
+        $null = (New-Object -ComObject WScript.Shell).Popup($msg, 0, 'Pyn 更新', 0x30)
+    } catch { }
+} finally {
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    try { Stop-Transcript | Out-Null } catch { }
+}
+exit $code
+"#;
+
+#[cfg(windows)]
+fn render_update_script(
+    zip_path: &Path,
+    staging: &Path,
+    install_dir: &Path,
+    log_path: &Path,
+    wait_pid: u32,
+) -> String {
+    UPDATE_SCRIPT_TEMPLATE
+        .replace("@@WAIT_PID@@", &wait_pid.to_string())
+        .replace("@@ZIP@@", &ps_single_quoted(zip_path))
+        .replace("@@STAGING@@", &ps_single_quoted(staging))
+        .replace("@@TARGET@@", &ps_single_quoted(install_dir))
+        .replace("@@LOG@@", &ps_single_quoted(log_path))
+        .replace("@@PAGE@@", RELEASES_PAGE_URL)
+        .replace('\n', "\r\n")
 }
 
 #[cfg(windows)]
@@ -845,27 +935,8 @@ pub fn launch_update_installer(
         .collect();
     let staging = updates_dir.join(format!("staging-{safe_ver}"));
     let script_path = updates_dir.join("run_update.ps1");
-
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
-$waitPid = {wait_pid}\r\n\
-for ($i = 0; $i -lt 50; $i++) {{\r\n\
-    if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-    Start-Sleep -Milliseconds 100\r\n\
-}}\r\n\
-$zip = '{zip}'\r\n\
-$staging = '{staging}'\r\n\
-$targetDir = '{target}'\r\n\
-if (Test-Path -LiteralPath $staging) {{ Remove-Item -LiteralPath $staging -Recurse -Force }}\r\n\
-Expand-Archive -LiteralPath $zip -DestinationPath $staging -Force\r\n\
-$installer = Get-ChildItem -Path $staging -Filter 'install.ps1' -Recurse -File | Select-Object -First 1\r\n\
-if (-not $installer) {{ throw '更新包中缺少 install.ps1' }}\r\n\
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer.FullName -Dir $targetDir -NoPause\r\n",
-        wait_pid = wait_pid,
-        zip = ps_single_quoted(zip_path),
-        staging = ps_single_quoted(&staging),
-        target = ps_single_quoted(install_dir),
-    );
+    let log_path = updates_dir.join(UPDATE_LOG_NAME);
+    let script = render_update_script(zip_path, &staging, install_dir, &log_path, wait_pid);
 
     let mut bytes = Vec::with_capacity(script.len() + 3);
     bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -900,6 +971,11 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.0.9", "0.1.0"));
         assert!(!is_newer_version("0.1.0-rc1", "0.1.0"));
+
+        // CI builds of main carry build metadata (`X.Y.Z+dev.N`) and compare equal to `X.Y.Z`.
+        assert_eq!(parse_semver("0.2.0+dev.7"), Some((0, 2, 0, false)));
+        assert!(!is_newer_version("0.2.0", "0.2.0+dev.7"));
+        assert!(is_newer_version("0.2.1", "0.2.0+dev.7"));
     }
 
     #[test]
@@ -1012,6 +1088,54 @@ mod tests {
         let installed_exe = dir.join("ime-settings.exe");
         assert_eq!(resolve_install_dir(Some(&installed_exe)), dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_update_cache_keeps_only_listed_entries() {
+        let dir = std::env::temp_dir().join(format!("pyn_upd_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("staging-0.2.0").join("Pyn-0.2.0-windows");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("install.ps1"), b"x").unwrap();
+        for name in [
+            "Pyn-0.2.0-windows.zip",
+            "Pyn-0.2.1-windows.zip.part",
+            "Pyn-0.2.1-windows.zip",
+            "run_update.ps1",
+            UPDATE_LOG_NAME,
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        prune_update_cache(&dir, &["pyn-0.2.1-windows.zip", UPDATE_LOG_NAME]);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Pyn-0.2.1-windows.zip", UPDATE_LOG_NAME]);
+
+        prune_update_cache(&dir.join("missing"), &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_script_is_fully_rendered_and_quoted() {
+        let script = render_update_script(
+            Path::new(r"C:\Users\O'Neil\updates\Pyn-0.2.1-windows.zip"),
+            Path::new(r"C:\Users\O'Neil\updates\staging-0.2.1"),
+            Path::new(r"C:\Program Files\Pyn"),
+            Path::new(r"C:\Users\O'Neil\updates\update.log"),
+            4242,
+        );
+        assert!(!script.contains("@@"), "unreplaced placeholder:\n{script}");
+        assert!(script.contains("$waitPid = 4242\r\n"));
+        assert!(script.contains(r"$zip = 'C:\Users\O''Neil\updates\Pyn-0.2.1-windows.zip'"));
+        assert!(script.contains(r"$targetDir = 'C:\Program Files\Pyn'"));
+        assert!(script.contains("-Dir $targetDir -NoPause"));
+        assert!(script.contains(RELEASES_PAGE_URL));
+        assert!(!script.replace("\r\n", "").contains('\n'));
     }
 
     #[test]

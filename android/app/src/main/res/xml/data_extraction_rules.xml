@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and newer: the same files as backup_rules.xml, for cloud backup and device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="pyn_ime_prefs.xml" />
+        <include domain="file" path="user_dict.tsv" />
+        <include domain="file" path="custom_phrases.txt" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="pyn_ime_prefs.xml" />
+        <include domain="file" path="user_dict.tsv" />
+        <include domain="file" path="custom_phrases.txt" />
+    </device-transfer>
+</data-extraction-rules>

@@ -2,14 +2,17 @@ package com.pyn.ime
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ComponentName
 import android.content.res.ColorStateList
 import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputFilter
 import android.text.TextWatcher
+import android.text.format.Formatter
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,14 +23,21 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 
 class SettingsActivity : Activity() {
 
     private lateinit var prefs: Prefs
+    private lateinit var enabledTv: TextView
+    private lateinit var enableBtn: Button
+    private lateinit var currentTv: TextView
+    private lateinit var switchBtn: Button
     private lateinit var statusTv: TextView
+    private lateinit var retryBtn: Button
     private lateinit var statsTv: TextView
+    private lateinit var warningTv: TextView
 
     private val modelListener: (ModelManager.State) -> Unit = { st ->
         renderStatus(st)
@@ -47,53 +57,69 @@ class SettingsActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(24))
         }
 
-        // Status Card
+        fun section(title: String) {
+            root.addView(TextView(this).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(palette.subText)
+                setPadding(dp(4), dp(20), dp(4), dp(4))
+            })
+        }
+
+        // Status: is the keyboard enabled and selected, and is the model ready.
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(6), dp(14), dp(12))
             background = GradientDrawable().apply {
                 setColor(palette.barBg)
                 cornerRadius = dp(10).toFloat()
             }
         }
-        statusTv = TextView(this).apply {
-            text = "引擎状态：初始化中…"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(palette.keyText)
+        fun statusRow(button: Button): TextView {
+            val tv = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextColor(palette.keyText)
+            }
+            card.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44)
+                addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(button)
+            })
+            return tv
         }
+        enableBtn = Button(this).apply {
+            text = "去启用"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+        }
+        switchBtn = Button(this).apply {
+            text = "切换"
+            setOnClickListener { imm().showInputMethodPicker() }
+        }
+        retryBtn = Button(this).apply {
+            text = "重试"
+            setOnClickListener { ModelManager.ensureInitialized(this@SettingsActivity) }
+        }
+        enabledTv = statusRow(enableBtn)
+        currentTv = statusRow(switchBtn)
+        statusTv = statusRow(retryBtn)
         statsTv = TextView(this).apply {
-            text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(palette.subText)
-            setPadding(0, dp(4), 0, 0)
         }
-        card.addView(statusTv)
+        warningTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(if (palette.isDark) 0xFFFFB4AB.toInt() else 0xFFB3261E.toInt())
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+        }
         card.addView(statsTv)
+        card.addView(warningTv)
         root.addView(card, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
-
-        // Setup buttons
-        val btnEnable = Button(this).apply {
-            text = "1. 在系统设置中启用「Pyn 拼音」"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-            }
-        }
-        val btnSwitch = Button(this).apply {
-            text = "2. 切换输入法为「Pyn 拼音」"
-            setOnClickListener {
-                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.showInputMethodPicker()
-            }
-        }
-        root.addView(btnEnable, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) })
-        root.addView(btnSwitch, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(14) })
 
         // Test input box
@@ -112,11 +138,13 @@ class SettingsActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(16) })
 
+        section("外观")
         // Keyboard accent color: presets + custom #RRGGBB
         val accentLabel = TextView(this).apply {
             text = "键盘主题色"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(palette.subText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(palette.keyText)
+            setPadding(dp(4), dp(6), dp(4), 0)
         }
         root.addView(accentLabel, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -134,6 +162,7 @@ class SettingsActivity : Activity() {
             setTextColor(palette.keyText)
         }
         val switches = ArrayList<Switch>()
+        val seekBars = ArrayList<SeekBar>()
 
         fun tintSwitches() {
             val cur = prefs.accentColor
@@ -144,6 +173,11 @@ class SettingsActivity : Activity() {
                 sw.trackTintList = ColorStateList(states, intArrayOf(
                     KeyboardTheme.blend(palette.barBg, accent, 0.55f), palette.chipBg
                 ))
+            }
+            val accentTint = ColorStateList.valueOf(accent)
+            seekBars.forEach { bar ->
+                bar.thumbTintList = accentTint
+                bar.progressTintList = accentTint
             }
         }
 
@@ -271,38 +305,211 @@ class SettingsActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(14) })
 
-        // Switches
-        fun addSwitch(label: String, initial: Boolean, onToggle: (Boolean) -> Unit) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-            }
-            val tv = TextView(this).apply {
+        val rowBackground = TypedValue().also {
+            theme.resolveAttribute(android.R.attr.selectableItemBackground, it, true)
+        }.resourceId
+        val sample = KeyFeedback(this)
+
+        fun setSummary(view: TextView, summary: String?) {
+            view.text = summary.orEmpty()
+            view.visibility = if (summary.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
+
+        // A label with an optional one-line summary under it.
+        fun textBlock(label: String, summary: String?): Pair<LinearLayout, TextView> {
+            val head = TextView(this).apply {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setTextColor(palette.keyText)
             }
-            val sw = Switch(this).apply {
-                isChecked = initial
-                setOnCheckedChangeListener { _, checked ->
-                    onToggle(checked)
-                    prefs.syncToEngine()
-                    renderStatus(ModelManager.state)
-                }
+            val sub = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(palette.subText)
             }
-            row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            switches.add(sw)
-            row.addView(sw)
-            root.addView(row)
+            setSummary(sub, summary)
+            val block = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(head)
+                addView(sub)
+            }
+            return block to sub
         }
 
-        addSwitch("神经网络重排（Reranker）", prefs.useReranker) { prefs.useReranker = it }
-        addSwitch("用户词库自学习", prefs.learningEnabled) { prefs.learningEnabled = it }
-        addSwitch("CS / AI 术语增强", prefs.csAiBoost) { prefs.csAiBoost = it }
-        addSwitch("默认中文标点", prefs.chinesePunct) { prefs.chinesePunct = it }
-        addSwitch("按键震动反馈", prefs.hapticEnabled) { prefs.hapticEnabled = it }
-        addSwitch("按键气泡预览", prefs.keyPreviewEnabled) { prefs.keyPreviewEnabled = it }
+        fun addSwitch(
+            label: String,
+            summary: String?,
+            initial: Boolean,
+            engine: Boolean = true,
+            onToggle: (Boolean) -> Unit
+        ) {
+            val sw = Switch(this).apply {
+                isChecked = initial
+                contentDescription = label
+                setOnCheckedChangeListener { _, checked ->
+                    onToggle(checked)
+                    if (engine) prefs.syncToEngine()
+                }
+            }
+            switches.add(sw)
+            val (block, _) = textBlock(label, summary)
+            root.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setBackgroundResource(rowBackground)
+                // The whole row toggles, not only the small switch.
+                setOnClickListener { sw.toggle() }
+                addView(block, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(sw)
+            })
+        }
+
+        fun addAction(label: String, summary: String?, onClick: () -> Unit): TextView {
+            val (block, sub) = textBlock(label, summary)
+            val arrow = TextView(this).apply {
+                text = "›"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTextColor(palette.subText)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            root.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(12), dp(4), dp(12))
+                setBackgroundResource(rowBackground)
+                setOnClickListener { onClick() }
+                addView(block, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(arrow)
+            })
+            return sub
+        }
+
+        fun addSlider(
+            label: (Int) -> String,
+            summary: String?,
+            from: Int,
+            to: Int,
+            step: Int,
+            initial: Int,
+            onChange: (Int) -> Unit
+        ) {
+            val start = initial.coerceIn(from, to)
+            val (block, _) = textBlock(label(start), summary)
+            val head = block.getChildAt(0) as TextView
+            val bar = SeekBar(this).apply {
+                max = (to - from) / step
+                progress = (start - from) / step
+                if (Build.VERSION.SDK_INT >= 30) stateDescription = label(start)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val value = from + progress * step
+                        head.text = label(value)
+                        if (Build.VERSION.SDK_INT >= 30) seekBar?.stateDescription = label(value)
+                        if (fromUser) onChange(value)
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                })
+            }
+            seekBars.add(bar)
+            root.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(8), dp(4), dp(4))
+                addView(block)
+                addView(bar, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ))
+            })
+        }
+
+        addSlider(
+            { "键盘高度 $it%" }, "横屏时会自动再降低一些",
+            KeyboardMetrics.MIN_HEIGHT_PERCENT, KeyboardMetrics.MAX_HEIGHT_PERCENT, 5,
+            prefs.keyboardHeightPercent
+        ) { prefs.keyboardHeightPercent = it }
+        addSwitch("按键气泡预览", null, prefs.keyPreviewEnabled, engine = false) { prefs.keyPreviewEnabled = it }
+
+        section("按键")
+        addSwitch("按键震动", null, prefs.hapticEnabled, engine = false) { prefs.hapticEnabled = it }
+        addSlider(
+            { "震动强度：${KeyFeedback.VIBRATION_LABELS[it]}" }, null,
+            0, KeyFeedback.VIBRATION_LABELS.size - 1, 1, prefs.vibrationLevel
+        ) {
+            prefs.vibrationLevel = it
+            sample.load(prefs)
+            sample.keyDown(root)
+        }
+        addSwitch("按键音", null, prefs.soundEnabled, engine = false) { prefs.soundEnabled = it }
+        addSlider({ "按键音量 $it%" }, null, 0, 100, 10, prefs.soundVolume) {
+            prefs.soundVolume = it
+            sample.load(prefs)
+            sample.keyDown(root)
+        }
+        addSlider(
+            { "长按时长 $it 毫秒" }, "长按出符号、按住连续删除之前的等待时间",
+            Prefs.LONG_PRESS_MIN_MS, Prefs.LONG_PRESS_MAX_MS, 50, prefs.longPressDelayMs
+        ) { prefs.longPressDelayMs = it }
+        addSwitch("按住删除键时整词删除", "按住约 2.5 秒后改为一次删一个词", prefs.backspaceByWord, engine = false) {
+            prefs.backspaceByWord = it
+        }
+
+        section("输入")
+        addSwitch("默认中文标点", null, prefs.chinesePunct) { prefs.chinesePunct = it }
+        addSwitch("英文自动大写", "按输入框的要求自动大写句首字母", prefs.autoCapitalize, engine = false) {
+            prefs.autoCapitalize = it
+        }
+        fun fuzzySummary(): String {
+            val enabled = prefs.fuzzyRules
+            val n = NativeEngine.fuzzyRules().count { it.first in enabled }
+            return if (n == 0) "未开启" else "已开启 $n 项"
+        }
+        lateinit var fuzzySub: TextView
+        fuzzySub = addAction("模糊音", fuzzySummary()) {
+            val rules = NativeEngine.fuzzyRules()
+            val enabled = prefs.fuzzyRules
+            val checked = BooleanArray(rules.size) { rules[it].first in enabled }
+            AlertDialog.Builder(this)
+                .setTitle("模糊音")
+                .setMultiChoiceItems(rules.map { it.second }.toTypedArray(), checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定") { _, _ ->
+                    prefs.fuzzyRules = rules.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet()
+                    prefs.syncToEngine()
+                    setSummary(fuzzySub, fuzzySummary())
+                }
+                .show()
+        }
+        addSwitch("拼写纠错", "自动纠正按错的拼音字母", prefs.typoCorrection) { prefs.typoCorrection = it }
+        addSwitch("快捷输入", "rq 日期、sj 时间、xq 星期，v 加数字输入中文数字", prefs.quickInput) {
+            prefs.quickInput = it
+        }
+        addSwitch("自定义短语", null, prefs.customPhrasesEnabled) { prefs.customPhrasesEnabled = it }
+        addAction("编辑自定义短语", "输入编码时，短语排在候选第一位") {
+            startActivity(Intent(this, CustomPhrasesActivity::class.java))
+        }
+        addSwitch("联想下一个词", "上屏后在候选栏显示接下来可能输入的词", prefs.predictNext) {
+            prefs.predictNext = it
+        }
+        addSwitch("CS / AI 术语增强", null, prefs.csAiBoost) { prefs.csAiBoost = it }
+        addSwitch("神经网络重排（Reranker）", null, prefs.useReranker) { prefs.useReranker = it }
+        addSwitch(
+            "剪贴板记录", "只在键盘显示时读取，最多保留 20 条；关闭时清空",
+            prefs.clipboardHistoryEnabled, engine = false
+        ) {
+            prefs.clipboardHistoryEnabled = it
+            if (!it) ClipboardHistory.clear(this)
+        }
+
+        section("学习")
+        addSwitch("使用已学词", "关闭后候选不受已学词影响", prefs.learningEnabled) { prefs.learningEnabled = it }
+        addSwitch("暂停记录新词", "已学词照常使用，不再记录新词", prefs.learningPaused) { prefs.learningPaused = it }
+        addAction("管理已学词", "搜索、删除、导入和导出") {
+            startActivity(Intent(this, UserDictActivity::class.java))
+        }
 
         renderAccent()
         setContentView(ScrollView(this).apply { addView(root) })
@@ -313,7 +520,13 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        renderStatus(ModelManager.state)
+        refreshStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The input method picker is a dialog: closing it only gives the window focus back.
+        if (hasFocus) refreshStatus()
     }
 
     override fun onDestroy() {
@@ -321,30 +534,70 @@ class SettingsActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun imm(): InputMethodManager = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+
+    private fun refreshStatus() {
+        val enabled = try {
+            imm().enabledInputMethodList.any { it.packageName == packageName }
+        } catch (e: RuntimeException) {
+            false
+        }
+        val defaultIme = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        val current = defaultIme != null &&
+            ComponentName.unflattenFromString(defaultIme)?.packageName == packageName
+        enabledTv.text = if (enabled) "✓ 已在系统中启用" else "✗ 尚未在系统中启用"
+        enableBtn.visibility = if (enabled) View.GONE else View.VISIBLE
+        currentTv.text = if (current) "✓ 正在使用 Pyn 拼音" else "✗ 当前输入法不是 Pyn 拼音"
+        switchBtn.visibility = if (enabled && !current) View.VISIBLE else View.GONE
+        renderStatus(ModelManager.state)
+    }
+
     private fun renderStatus(st: ModelManager.State) {
+        retryBtn.visibility = if (st is ModelManager.State.Error) View.VISIBLE else View.GONE
         when (st) {
             is ModelManager.State.Idle -> {
-                statusTv.text = "引擎状态：等待初始化"
+                statusTv.text = "词库模型：等待加载"
                 statsTv.text = ""
+                showWarning(null)
             }
             is ModelManager.State.Loading -> {
-                statusTv.text = "引擎状态：${st.stage}"
-                statsTv.text = "首次启动需解压内置模型（~179 MB），请稍候…"
+                statusTv.text = "词库模型：${st.stage}"
+                val bytes = ModelManager.bundledModelBytes(this)
+                statsTv.text = if (bytes > 0) {
+                    "首次启动需要解压内置模型（约 ${Formatter.formatShortFileSize(this, bytes)}），请稍候…"
+                } else {
+                    "首次启动需要解压内置模型，请稍候…"
+                }
+                showWarning(null)
             }
             is ModelManager.State.Ready -> {
-                statusTv.text = "引擎状态：已就绪（加载耗时 %.0f ms）".format(st.loadMs)
-                val info = NativeEngine.stats()
-                statsTv.text = "Reranker: %s | 词汇学习: %d 词 / %d 新词 | 最近解码: %.1f ms".format(
-                    if (info.rerankerLoaded && info.useReranker) "开启" else "关闭",
-                    info.activeVocabWords,
-                    info.activeOovWords,
-                    info.lastLatencyMs
-                )
+                statusTv.text = "✓ 词库模型已就绪（加载 %.0f 毫秒）".format(st.loadMs)
+                ModelManager.runInBackground {
+                    val info = NativeEngine.stats()
+                    runOnUiThread { renderStats(info) }
+                }
             }
             is ModelManager.State.Error -> {
-                statusTv.text = "引擎状态：加载失败"
+                statusTv.text = "✗ 词库模型加载失败"
                 statsTv.text = st.message
+                showWarning(null)
             }
         }
+    }
+
+    private fun renderStats(info: EngineStats) {
+        if (isFinishing || isDestroyed || ModelManager.state !is ModelManager.State.Ready) return
+        statsTv.text = "重排：%s · 已学词 %d · 自定义短语 %d 条 · 最近解码 %.1f 毫秒".format(
+            if (info.rerankerLoaded && info.useReranker) "开启" else "关闭",
+            info.activeVocabWords + info.activeOovWords + info.activeEnglishWords,
+            info.customPhrases,
+            info.lastLatencyMs
+        )
+        showWarning(info.userDictWarning)
+    }
+
+    private fun showWarning(text: String?) {
+        warningTv.text = text.orEmpty()
+        warningTv.visibility = if (text.isNullOrEmpty()) View.GONE else View.VISIBLE
     }
 }

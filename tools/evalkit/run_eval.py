@@ -24,7 +24,8 @@ SETS = ROOT / "eval" / "sets"
 REPORTS = ROOT / "eval" / "reports"
 EXTERNAL = ROOT / ".external"
 DEFAULT_SUITES = ["function_words", "incremental", "abbrev", "precedence", "de_grammar", "general"]
-CASE_SUITES = DEFAULT_SUITES + ["modern_orthography"]
+# Extra suites run only on request (--suites ...); typing_habits needs fuzzy / typo for some groups.
+CASE_SUITES = DEFAULT_SUITES + ["modern_orthography", "typing_habits"]
 NBEST = 10
 RIME_DIRS = {"rime-plain": "rime_plain", "rime-gram": "rime_gram", "rime-gram-ctx": "rime_gram_ctx"}
 
@@ -88,6 +89,11 @@ def summarize(cases: list[dict], results: list[dict]) -> dict:
     groups: dict[str, list[dict]] = {"all": results}
     for result in results:
         groups.setdefault(by_id[result["id"]]["split"], []).append(result)
+    # Suites whose cases carry a `group` (typing_habits) also get one row per group.
+    for result in results:
+        group = by_id[result["id"]].get("group")
+        if group:
+            groups.setdefault(f"g:{group}", []).append(result)
     summary = {}
     for key, group in groups.items():
         texted = [r for r in group if "exact" in r]
@@ -103,7 +109,20 @@ def summarize(cases: list[dict], results: list[dict]) -> dict:
             "gate_cases": len(gated),
             "gate_failures": sum(not r["passed"] for r in gated),
         }
+        requires = sorted({by_id[r["id"]]["requires"] for r in group if by_id[r["id"]].get("requires")})
+        if requires:
+            summary[key]["requires"] = requires
     return summary
+
+
+def engine_features(capabilities: dict) -> list[str]:
+    """Optional conversion features the engine reports as switched on (ime-cli --fuzzy / --typo)."""
+    features = []
+    if capabilities.get("fuzzy"):
+        features.append("fuzzy")
+    if capabilities.get("typo"):
+        features.append("typo")
+    return features
 
 
 def ratio(numerator: int, denominator: int) -> float | None:
@@ -211,8 +230,11 @@ def print_table(name: str, report: dict) -> None:
             def show(value):
                 return "-" if value is None else f"{value * 100:.2f}"
             gate = f"{row['gate_failures']}/{row['gate_cases']}" if row["gate_cases"] else "-"
+            missing = [f for f in row.get("requires", []) if f not in report.get("features", [])
+                       and split.startswith("g:")]
+            note = f"  (needs {'+'.join(missing)}, off)" if missing else ""
             print(f"{suite:16s}{split:9s}{row['cases']:6d}{show(row['exact']):>8s}"
-                  f"{show(row['nbest']):>8s}{show(row['cer']):>8s}{show(row['focus_pass']):>8s}{gate:>12s}")
+                  f"{show(row['nbest']):>8s}{show(row['cer']):>8s}{show(row['focus_pass']):>8s}{gate:>12s}{note}")
     pollution = report.get("pollution", {})
     if pollution:
         first = next(iter(pollution.values()))
@@ -248,7 +270,8 @@ def main() -> None:
         checks = checks[:: max(1, len(checks) // args.limit)]
     engine = build_engine(args)
 
-    report = {"engine": engine.name, "suites": {}, "cases": {}}
+    report = {"engine": engine.name, "features": engine_features(engine.capabilities),
+              "suites": {}, "cases": {}}
     timings: list[float] = []
     bad_contexts = 0
     started = time.time()

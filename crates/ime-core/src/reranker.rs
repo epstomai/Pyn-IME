@@ -1345,7 +1345,7 @@ unsafe fn fast_exp_neon(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch6
     use std::arch::aarch64::*;
 
     let x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.0)), vdupq_n_f32(88.0));
-    let n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504)));
+    let n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(std::f32::consts::LOG2_E)));
     let r = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(0.693145751953125)), n, vdupq_n_f32(1.4286068203094172e-6));
     let one = vdupq_n_f32(1.0);
     let mut p = vfmaq_f32(vdupq_n_f32(0.008333334), vdupq_n_f32(0.0013888889), r);
@@ -1408,7 +1408,7 @@ unsafe fn fast_exp_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::_
     let hi = _mm256_set1_ps(88.0_f32);
     let x = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
 
-    let log2e = _mm256_set1_ps(1.44269504_f32);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
     let ln2_hi = _mm256_set1_ps(0.693145751953125_f32);
     let ln2_lo = _mm256_set1_ps(1.4286068203094172e-6_f32);
 

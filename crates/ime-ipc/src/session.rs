@@ -1,10 +1,19 @@
 //! Pure-Rust IME composing and key-dispatch state machine shared by the TSF shell and tests.
 
-use crate::config::ImeConfig;
+use std::time::{Duration, Instant};
+
+use crate::config::{ImeConfig, ShiftToggleKey};
 use crate::english::{is_learnable_english, suggest_english_candidates};
 use crate::protocol::{WireCandidate, WireCandidateKind};
 
 const MAX_KEYS_LEN: usize = 64;
+
+/// Physical Shift key behind a Shift press, when the host reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftSide {
+    Left,
+    Right,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -60,6 +69,9 @@ pub enum KeyAction {
 struct LockedSegment {
     text: String,
     raw_keys: String,
+    /// Length of `keys` right after this segment was locked. Keys typed beyond it are newer than
+    /// the lock, so Backspace deletes them before undoing the lock.
+    keys_len_after: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -87,8 +99,18 @@ pub struct SessionController {
     last_fallback_tail: Option<char>,
     shift_pending_tap: bool,
     shift_combo_used: bool,
-    open_double_quote: bool,
-    open_single_quote: bool,
+    shift_toggle_key: ShiftToggleKey,
+    /// Side of the Shift key behind the pending tap (`None` = not reported).
+    shift_side: Option<ShiftSide>,
+    /// When the pending Shift tap went down.
+    shift_down_at: Option<Instant>,
+    /// A Shift held longer than this is not a tap (`None` = no limit).
+    shift_tap_max_hold: Option<Duration>,
+    semicolon_quote_select: bool,
+    comma_period_paging: bool,
+    /// First index (within the active view) of every candidate page when the UI packs pages to
+    /// fit the screen; `None` = fixed `page_size` pages.
+    page_starts: Option<Vec<usize>>,
 }
 
 impl Default for SessionController {
@@ -123,13 +145,22 @@ impl SessionController {
             last_fallback_tail: None,
             shift_pending_tap: false,
             shift_combo_used: false,
-            open_double_quote: true,
-            open_single_quote: true,
+            shift_toggle_key: ShiftToggleKey::Both,
+            shift_side: None,
+            shift_down_at: None,
+            shift_tap_max_hold: None,
+            semicolon_quote_select: false,
+            comma_period_paging: false,
+            page_starts: None,
         }
     }
 
     pub fn set_page_size(&mut self, size: usize) {
-        self.page_size = size.clamp(3, 9);
+        let size = size.clamp(3, 9);
+        if size != self.page_size {
+            self.page_starts = None;
+        }
+        self.page_size = size;
     }
 
     pub fn set_shift_toggle_enabled(&mut self, enabled: bool) {
@@ -142,6 +173,55 @@ impl SessionController {
 
     pub fn shift_toggle_enabled(&self) -> bool {
         self.shift_toggle_enabled
+    }
+
+    /// Which Shift key toggles Chinese/English. `Left` / `Right` need the side from
+    /// [`Self::note_shift_side`]; a press whose side was never reported does not toggle then.
+    pub fn set_shift_toggle_key(&mut self, key: ShiftToggleKey) {
+        self.shift_toggle_key = key;
+    }
+
+    pub fn shift_toggle_key(&self) -> ShiftToggleKey {
+        self.shift_toggle_key
+    }
+
+    /// A Shift held down longer than `max` is not a tap and does not toggle on release
+    /// (`None`, the default, keeps every clean release a tap).
+    pub fn set_shift_tap_max_hold(&mut self, max: Option<Duration>) {
+        self.shift_tap_max_hold = max;
+    }
+
+    /// Records which Shift key is behind the pending tap (call after noting the `ShiftDown`).
+    pub fn note_shift_side(&mut self, side: ShiftSide) {
+        if self.shift_pending_tap {
+            self.shift_side = Some(side);
+        }
+    }
+
+    /// Something else happened while Shift was held (a mouse click or drag, ...): its release
+    /// must not toggle Chinese/English.
+    pub fn cancel_shift_tap(&mut self) {
+        self.shift_pending_tap = false;
+        self.shift_combo_used = true;
+    }
+
+    /// While composing Chinese, `;` / `'` pick the 2nd / 3rd candidate of the page (`'` then no
+    /// longer separates syllables).
+    pub fn set_semicolon_quote_select(&mut self, enabled: bool) {
+        self.semicolon_quote_select = enabled;
+    }
+
+    pub fn semicolon_quote_select(&self) -> bool {
+        self.semicolon_quote_select
+    }
+
+    /// While composing Chinese, `,` / `.` page the candidates instead of committing punctuation.
+    pub fn set_comma_period_paging(&mut self, enabled: bool) {
+        self.comma_period_paging = enabled;
+    }
+
+    pub fn comma_period_paging(&self) -> bool {
+        self.comma_period_paging
     }
 
     pub fn set_initial_upper_english(&mut self, enabled: bool) {
@@ -174,6 +254,9 @@ impl SessionController {
         self.set_initial_upper_english(cfg.initial_upper_english);
         self.set_smart_english_punct(cfg.smart_english_punct);
         self.set_underscore_halfwidth(cfg.underscore_halfwidth);
+        self.set_shift_toggle_key(cfg.shift_toggle_key);
+        self.set_semicolon_quote_select(cfg.semicolon_quote_select);
+        self.set_comma_period_paging(cfg.comma_period_paging);
         if prev.is_none()
             || prev.is_some_and(|p| p.default_chinese_punct != cfg.default_chinese_punct)
         {
@@ -241,9 +324,16 @@ impl SessionController {
         !self.keys.is_empty() || !self.locked_segments.is_empty()
     }
 
+    /// `v` + digits (`v123`, `v3.14`): digits and one `.` are typed into the composition and the
+    /// server offers number / quick candidates for it.
+    pub fn is_v_mode(&self) -> bool {
+        self.locked_segments.is_empty() && is_v_mode_keys(&self.keys)
+    }
+
     pub fn is_english_composing(&self) -> bool {
         self.locked_segments.is_empty()
             && self.is_composing()
+            && !is_v_mode_keys(&self.keys)
             && (self.mode == InputMode::English
                 || self.keys.bytes().any(|b| {
                     b.is_ascii_uppercase() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-')
@@ -336,11 +426,26 @@ impl SessionController {
         }
         if self.shift_pending_tap && !matches!(event, KeyEvent::ShiftDown | KeyEvent::ShiftUp) {
             if !mods.shift {
-                return Some(self.handle_key(KeyEvent::ShiftUp, KeyModifiers::default()));
+                // When the key-up was dropped the hold time is unknown, so it is not limited.
+                let action = self.finish_shift_tap(false);
+                if let KeyAction::Commit { ref text, .. } = action {
+                    self.last_fallback_tail = text.chars().last();
+                }
+                return Some(action);
             }
             self.shift_pending_tap = false;
         }
         None
+    }
+
+    /// Whether a Backspace right now would ask the server to undo the last commit.
+    pub fn undo_armed(&self) -> bool {
+        self.just_committed_chinese
+    }
+
+    /// Drops the pending post-commit undo (the caret moved, the user clicked, ...).
+    pub fn clear_pending_undo(&mut self) {
+        self.just_committed_chinese = false;
     }
 
     pub fn should_undo_on_passthrough_key(&mut self, event: KeyEvent, mods: KeyModifiers) -> bool {
@@ -376,6 +481,8 @@ impl SessionController {
                 if !is_repeat {
                     self.shift_pending_tap = true;
                     self.shift_combo_used = false;
+                    self.shift_down_at = Some(Instant::now());
+                    self.shift_side = None;
                 }
             }
             KeyEvent::ShiftUp => {}
@@ -392,8 +499,10 @@ impl SessionController {
     pub fn take_preserved_shift_tap(&mut self) -> Option<KeyAction> {
         let combo = self.shift_combo_used;
         self.shift_combo_used = false;
-        if combo || !self.shift_toggle_enabled {
+        if combo || !self.shift_toggle_enabled || !self.shift_release_qualifies(true) {
             self.shift_pending_tap = false;
+            self.shift_side = None;
+            self.shift_down_at = None;
             return None;
         }
         self.shift_pending_tap = true;
@@ -447,17 +556,22 @@ impl SessionController {
         if self.is_composing()
             || self.mode != InputMode::Chinese
             || !self.chinese_punct
-            || self.force_chinese_punct
-            || !self.smart_english_punct
             || mods.ctrl
             || mods.alt
             || mods.win
         {
             return false;
         }
+        // Chinese quotes open or close depending on the character before the caret.
+        if matches!(event, KeyEvent::Char('"' | '\'')) {
+            return true;
+        }
+        if self.force_chinese_punct || !self.smart_english_punct {
+            return false;
+        }
         match event {
             KeyEvent::Char('_') => !self.underscore_halfwidth,
-            KeyEvent::Char(ch) => matches!(ch, '.' | ':' | '^' | '<' | '>' | '\''),
+            KeyEvent::Char(ch) => matches!(ch, '.' | ',' | ':' | '^' | '<' | '>'),
             KeyEvent::RawChar('[' | ']') => true,
             _ => false,
         }
@@ -496,8 +610,15 @@ impl SessionController {
         host_preceding_char: Option<char>,
     ) -> KeyAction {
         let action = self.handle_key_inner(event, mods, host_preceding_char);
-        if let KeyAction::Commit { ref text, .. } = action {
-            self.last_fallback_tail = text.chars().last();
+        match action {
+            KeyAction::Commit { ref text, .. } => self.last_fallback_tail = text.chars().last(),
+            // Once the host deletes a character, the one before the caret is unknown.
+            KeyAction::PassThrough | KeyAction::PassThroughAndUndo
+                if matches!(event, KeyEvent::Backspace) =>
+            {
+                self.last_fallback_tail = None
+            }
+            _ => {}
         }
         action
     }
@@ -517,39 +638,15 @@ impl SessionController {
 
         match event {
             KeyEvent::ShiftDown => {
+                if !self.shift_pending_tap {
+                    self.shift_down_at = Some(Instant::now());
+                    self.shift_side = None;
+                }
                 self.shift_pending_tap = true;
                 self.shift_combo_used = false;
                 return KeyAction::PassThrough;
             }
-            KeyEvent::ShiftUp => {
-                self.shift_combo_used = false;
-                if !self.shift_pending_tap || !self.shift_toggle_enabled {
-                    self.shift_pending_tap = false;
-                    return KeyAction::PassThrough;
-                }
-                self.shift_pending_tap = false;
-                if self.is_composing() {
-                    if self.mode == InputMode::Chinese {
-                        let raw = self.take_composing_reset(false);
-                        self.mode = InputMode::English;
-                        return KeyAction::Commit {
-                            text: raw,
-                            learn_keys: None,
-                            learn_text: None,
-                        };
-                    } else {
-                        self.mode = InputMode::Chinese;
-                        self.keys.make_ascii_lowercase();
-                        self.clear_candidates();
-                        return KeyAction::UpdateComposition { need_convert: true };
-                    }
-                }
-                self.mode = match self.mode {
-                    InputMode::Chinese => InputMode::English,
-                    InputMode::English => InputMode::Chinese,
-                };
-                return KeyAction::ConsumedNoChange;
-            }
+            KeyEvent::ShiftUp => return self.finish_shift_tap(true),
             _ => {
                 self.shift_pending_tap = false;
                 self.shift_combo_used = mods.shift;
@@ -590,7 +687,7 @@ impl SessionController {
                             learn_keys: None,
                             learn_text: None,
                         }
-                    } else if let Some(mapped) = self.map_punct(ch) {
+                    } else if let Some(mapped) = self.map_punct(ch, effective_prev) {
                         KeyAction::Commit {
                             text: mapped.to_owned(),
                             learn_keys: None,
@@ -608,7 +705,7 @@ impl SessionController {
                             learn_keys: None,
                             learn_text: None,
                         }
-                    } else if let Some(mapped) = self.map_punct(ch) {
+                    } else if let Some(mapped) = self.map_punct(ch, effective_prev) {
                         KeyAction::Commit {
                             text: mapped.to_owned(),
                             learn_keys: None,
@@ -623,7 +720,20 @@ impl SessionController {
         }
 
         // Composing state
+        if let Some(action) = self.handle_v_mode_key(event) {
+            return action;
+        }
         match event {
+            KeyEvent::Char(';') if self.semicolon_quote_select && !self.is_english_composing() => {
+                self.select_on_page(1)
+            }
+            KeyEvent::Char('\'')
+                if self.semicolon_quote_select && !mods.shift && !self.is_english_composing() =>
+            {
+                self.select_on_page(2)
+            }
+            KeyEvent::Char(',') if self.pages_with_comma_period() => self.page_up(),
+            KeyEvent::Char('.') if self.pages_with_comma_period() => self.page_down(),
             KeyEvent::Char(ch @ 'a'..='z') if !mods.shift => {
                 if self.locked_raw_len() + self.keys.len() < MAX_KEYS_LEN {
                     self.keys.push(ch);
@@ -705,6 +815,15 @@ impl SessionController {
                 }
             }
             KeyEvent::RawChar(ch) => {
+                // `~` / `#` after pinyin are chat and topic marks (`好的~`, `#话题#`): keep the
+                // conversion as mapped punctuation does. Other raw symbols (`@`, `` ` ``, `{}`, `$`)
+                // still commit the typed letters, since they usually follow e-mail names, Markdown
+                // code or source code where the letters were meant literally.
+                if matches!(ch, '~' | '#') && !self.is_english_composing() {
+                    if let Some(action) = self.commit_full_chinese_with_suffix(ch) {
+                        return action;
+                    }
+                }
                 let had_locked = !self.locked_segments.is_empty();
                 let raw = self.take_composing_reset(false);
                 let (learn_keys, learn_text) = if !had_locked && is_learnable_english(&raw) {
@@ -771,10 +890,18 @@ impl SessionController {
             }
             KeyEvent::Backspace => {
                 self.exit_single_char_mode();
-                if let Some(last) = self.locked_segments.pop() {
-                    self.keys = format!("{}{}", last.raw_keys, self.keys);
-                    self.clear_candidates();
-                    return KeyAction::UpdateComposition { need_convert: true };
+                // Undo the most recent edit: keys typed after the last lock are deleted first, and
+                // the lock itself is undone only once the keys are back to what it left behind.
+                let undo_lock = self
+                    .locked_segments
+                    .last()
+                    .is_some_and(|seg| self.keys.len() <= seg.keys_len_after);
+                if undo_lock {
+                    if let Some(last) = self.locked_segments.pop() {
+                        self.keys = format!("{}{}", last.raw_keys, self.keys);
+                        self.clear_candidates();
+                        return KeyAction::UpdateComposition { need_convert: true };
+                    }
                 }
                 self.keys.pop();
                 if self.keys.is_empty() {
@@ -830,14 +957,14 @@ impl SessionController {
             }
             KeyEvent::Digit(d) if (1..=9).contains(&d) => {
                 let d_usize = d as usize;
-                let view_len = self.active_view_len();
-                let page_start = (self.selected / self.page_size) * self.page_size;
+                let (_, page_start, page_end, _) = self.page_of(self.selected);
                 let idx = page_start + (d_usize - 1);
-                let ascii_only =
-                    self.locked_segments.is_empty() && self.candidates.iter().all(|c| c.is_ascii());
-                let can_select = d_usize <= self.page_size
-                    && idx < view_len
-                    && !(ascii_only && self.candidates.len() <= 1);
+                let ascii_only = self.ascii_only();
+                // English / ASCII-only compositions keep digits as text (`Win32`, `Win10`, `Sha256`)
+                // rather than using them as selection keys that swallow the digit; completions are
+                // picked with Space / arrows / Tab instead. Only candidates shown on the current
+                // page can be picked (a narrow screen may show fewer than `page_size`).
+                let can_select = !ascii_only && d_usize <= self.page_size && idx < page_end;
                 if can_select {
                     if let Some(choice) = self.active_choice_at(idx) {
                         return self.apply_choice(choice);
@@ -897,6 +1024,7 @@ impl SessionController {
                                 let prev = self.selected_before_tab.take().unwrap_or(0);
                                 self.selected = prev.min(self.candidates.len().saturating_sub(1));
                             }
+                            self.page_starts = None;
                             return KeyAction::UpdateComposition {
                                 need_convert: false,
                             };
@@ -920,33 +1048,8 @@ impl SessionController {
                     KeyAction::ConsumedNoChange
                 }
             }
-            KeyEvent::PageUp | KeyEvent::Char('-') => {
-                let view_len = self.active_view_len();
-                if view_len > 0 {
-                    let page_idx = self.selected / self.page_size;
-                    if page_idx > 0 {
-                        self.selected = (page_idx - 1) * self.page_size;
-                    } else {
-                        self.selected = 0;
-                    }
-                }
-                KeyAction::UpdateComposition {
-                    need_convert: false,
-                }
-            }
-            KeyEvent::PageDown | KeyEvent::Char('=') => {
-                let view_len = self.active_view_len();
-                if view_len > 0 {
-                    let page_idx = self.selected / self.page_size;
-                    let total_pages = view_len.div_ceil(self.page_size);
-                    if page_idx + 1 < total_pages {
-                        self.selected = (page_idx + 1) * self.page_size;
-                    }
-                }
-                KeyAction::UpdateComposition {
-                    need_convert: false,
-                }
-            }
+            KeyEvent::PageUp | KeyEvent::Char('-') => self.page_up(),
+            KeyEvent::PageDown | KeyEvent::Char('=') => self.page_down(),
             KeyEvent::Char(ch) if is_mapped_punct(ch) => {
                 if self.is_english_composing() {
                     if !self.force_chinese_punct
@@ -971,7 +1074,9 @@ impl SessionController {
                         (None, None)
                     };
                     let punct = if self.force_chinese_punct && self.mode == InputMode::Chinese {
-                        self.map_punct(ch).unwrap_or("").to_owned()
+                        self.map_punct(ch, picked.chars().last())
+                            .unwrap_or("")
+                            .to_owned()
                     } else {
                         ch.to_string()
                     };
@@ -1015,8 +1120,17 @@ impl SessionController {
                             .cloned()
                     });
                 let picked_text = full_choice.map(|c| c.text);
+                let locked_prefix = self.locked_text();
+                let locked_raw = self.locked_raw_keys();
+                let rem_keys = self.keys.clone();
+                let before_punct = picked_text
+                    .as_deref()
+                    .unwrap_or(rem_keys.as_str())
+                    .chars()
+                    .last()
+                    .or_else(|| locked_prefix.chars().last());
                 let punct_owned = if self.force_chinese_punct {
-                    self.map_punct(ch).unwrap_or("").to_owned()
+                    self.map_punct(ch, before_punct).unwrap_or("").to_owned()
                 } else if !self.chinese_punct
                     || (ch == '_' && self.underscore_halfwidth)
                     || (picked_text.is_none()
@@ -1026,11 +1140,8 @@ impl SessionController {
                 {
                     ch.to_string()
                 } else {
-                    self.map_punct(ch).unwrap_or("").to_owned()
+                    self.map_punct(ch, before_punct).unwrap_or("").to_owned()
                 };
-                let locked_prefix = self.locked_text();
-                let locked_raw = self.locked_raw_keys();
-                let rem_keys = self.keys.clone();
                 let _ = self.take_composing_reset(false);
                 match picked_text {
                     Some(cand) => {
@@ -1082,6 +1193,7 @@ impl SessionController {
             .collect();
         self.candidates = cands;
         self.choices = choices;
+        self.page_starts = None;
         self.segmented_preedit.clear();
         self.first_char_offset = None;
         self.first_syllable_len = 0;
@@ -1100,6 +1212,7 @@ impl SessionController {
     ) {
         self.candidates = items.iter().map(|it| it.text.clone()).collect();
         self.choices = items;
+        self.page_starts = None;
         self.segmented_preedit = segmented_preedit.unwrap_or_default();
         self.first_char_offset = first_char_offset.filter(|&off| off < self.candidates.len());
         self.first_syllable_len = first_syllable_len;
@@ -1115,12 +1228,52 @@ impl SessionController {
         if view.is_empty() {
             return (0, 0, &[], 0);
         }
-        let total_pages = view.len().div_ceil(self.page_size);
         let sel = self.selected.min(view.len() - 1);
-        let page_idx = (sel / self.page_size).min(total_pages - 1);
-        let start = page_idx * self.page_size;
-        let end = (start + self.page_size).min(view.len());
+        let (page_idx, start, end, total_pages) = self.page_of(sel);
         (page_idx, total_pages, &view[start..end], sel - start)
+    }
+
+    /// Lets the UI pack pages to what fits on screen: `starts` holds the first index (within
+    /// [`Self::all_candidates`]) of every page, beginning with 0, each page at most `page_size`
+    /// long. Invalid input or `None` keeps fixed pages; any change of the list resets to them.
+    pub fn set_page_starts(&mut self, starts: Option<Vec<usize>>) {
+        let len = self.active_view_len();
+        let page_size = self.page_size;
+        self.page_starts = starts.filter(|s| {
+            s.first() == Some(&0)
+                && s.windows(2)
+                    .all(|w| w[0] < w[1] && w[1] - w[0] <= page_size)
+                && s.last()
+                    .is_some_and(|&last| last < len && len - last <= page_size)
+        });
+    }
+
+    /// Picks the `n`-th (0-based) candidate shown on the current page exactly like the digit keys
+    /// (mouse clicks); indices outside the page are ignored.
+    pub fn pick_on_page(&mut self, n: usize) -> KeyAction {
+        if !self.is_composing() {
+            return KeyAction::ConsumedNoChange;
+        }
+        self.select_on_page(n)
+    }
+
+    /// Text of the highlighted candidate, if any.
+    pub fn highlighted_candidate(&self) -> Option<String> {
+        self.active_choice_at(self.selected).map(|c| c.text)
+    }
+
+    /// Asks for fresh candidates for the current keys (after the server forgot a learned word).
+    pub fn refresh_action(&mut self) -> KeyAction {
+        if !self.is_composing() {
+            KeyAction::ConsumedNoChange
+        } else if self.is_english_composing() {
+            self.refresh_english_candidates();
+            KeyAction::UpdateComposition {
+                need_convert: false,
+            }
+        } else {
+            KeyAction::UpdateComposition { need_convert: true }
+        }
     }
 
     pub fn all_candidates(&self) -> &[String] {
@@ -1148,6 +1301,8 @@ impl SessionController {
         self.last_fallback_tail = None;
         self.shift_pending_tap = false;
         self.shift_combo_used = false;
+        self.shift_side = None;
+        self.shift_down_at = None;
     }
 
     pub fn commit_raw_for_passthrough(&mut self) -> Option<String> {
@@ -1161,6 +1316,7 @@ impl SessionController {
     fn clear_candidates(&mut self) {
         self.candidates.clear();
         self.choices.clear();
+        self.page_starts = None;
         self.segmented_preedit.clear();
         self.first_char_offset = None;
         self.first_syllable_len = 0;
@@ -1170,8 +1326,176 @@ impl SessionController {
     }
 
     fn exit_single_char_mode(&mut self) {
+        if self.single_char_mode {
+            // The visible list switches back to the full view.
+            self.page_starts = None;
+        }
         self.single_char_mode = false;
         self.selected_before_tab = None;
+    }
+
+    /// `(page index, first index, end index, page count)` of the page holding `sel` within the
+    /// active view.
+    fn page_of(&self, sel: usize) -> (usize, usize, usize, usize) {
+        let len = self.active_view_len();
+        if len == 0 {
+            return (0, 0, 0, 0);
+        }
+        let sel = sel.min(len - 1);
+        if let Some(starts) = self
+            .page_starts
+            .as_deref()
+            .filter(|s| s.last().is_some_and(|&last| last < len))
+        {
+            let idx = match starts.binary_search(&sel) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let end = starts.get(idx + 1).copied().unwrap_or(len);
+            return (idx, starts[idx], end, starts.len());
+        }
+        let total = len.div_ceil(self.page_size);
+        let idx = (sel / self.page_size).min(total - 1);
+        let start = idx * self.page_size;
+        (idx, start, (start + self.page_size).min(len), total)
+    }
+
+    fn page_start_at(&self, page_idx: usize) -> usize {
+        match self.page_starts.as_deref() {
+            Some(starts) => starts.get(page_idx).copied().unwrap_or(0),
+            None => page_idx * self.page_size,
+        }
+    }
+
+    fn page_up(&mut self) -> KeyAction {
+        if self.active_view_len() > 0 {
+            let (page_idx, ..) = self.page_of(self.selected);
+            self.selected = if page_idx > 0 {
+                self.page_start_at(page_idx - 1)
+            } else {
+                0
+            };
+        }
+        KeyAction::UpdateComposition {
+            need_convert: false,
+        }
+    }
+
+    fn page_down(&mut self) -> KeyAction {
+        if self.active_view_len() > 0 {
+            let (page_idx, _, _, total_pages) = self.page_of(self.selected);
+            if page_idx + 1 < total_pages {
+                self.selected = self.page_start_at(page_idx + 1);
+            }
+        }
+        KeyAction::UpdateComposition {
+            need_convert: false,
+        }
+    }
+
+    /// Commits / locks the `n`-th (0-based) candidate of the current page, if it is shown there.
+    fn select_on_page(&mut self, n: usize) -> KeyAction {
+        let (_, start, end, _) = self.page_of(self.selected);
+        let idx = start + n;
+        if idx >= end {
+            return KeyAction::ConsumedNoChange;
+        }
+        match self.active_choice_at(idx) {
+            Some(choice) => {
+                self.selected = idx;
+                self.apply_choice(choice)
+            }
+            None => KeyAction::ConsumedNoChange,
+        }
+    }
+
+    /// No Chinese in sight: nothing locked and every candidate is ASCII.
+    fn ascii_only(&self) -> bool {
+        self.locked_segments.is_empty() && self.candidates.iter().all(|c| c.is_ascii())
+    }
+
+    fn pages_with_comma_period(&self) -> bool {
+        self.comma_period_paging && !self.is_english_composing() && !self.ascii_only()
+    }
+
+    /// `v` + digits: digits (also from the keypad) and one `.` extend the composition instead of
+    /// selecting candidates. Returns `None` for every other key or composition.
+    fn handle_v_mode_key(&mut self, event: KeyEvent) -> Option<KeyAction> {
+        if !self.locked_segments.is_empty() || !self.keys.starts_with('v') {
+            return None;
+        }
+        let in_v_mode = is_v_mode_keys(&self.keys);
+        if !in_v_mode && self.keys != "v" {
+            return None;
+        }
+        let ch = match event {
+            KeyEvent::Digit(d) if d <= 9 => (b'0' + d) as char,
+            KeyEvent::RawChar(c @ '0'..='9') => c,
+            KeyEvent::Char('.') | KeyEvent::RawChar('.') if in_v_mode => {
+                if self.keys.contains('.') {
+                    return Some(KeyAction::ConsumedNoChange);
+                }
+                '.'
+            }
+            _ => return None,
+        };
+        if self.keys.len() >= MAX_KEYS_LEN {
+            return Some(KeyAction::ConsumedNoChange);
+        }
+        self.keys.push(ch);
+        self.selected = 0;
+        Some(KeyAction::UpdateComposition { need_convert: true })
+    }
+
+    /// Releases the pending Shift press: a clean, short tap of the configured Shift key toggles
+    /// Chinese/English (committing the raw keys, or resuming Chinese decoding, when composing).
+    fn finish_shift_tap(&mut self, check_hold: bool) -> KeyAction {
+        self.shift_combo_used = false;
+        let tap = self.shift_pending_tap
+            && self.shift_toggle_enabled
+            && self.shift_release_qualifies(check_hold);
+        self.shift_pending_tap = false;
+        self.shift_side = None;
+        self.shift_down_at = None;
+        if !tap {
+            return KeyAction::PassThrough;
+        }
+        if self.is_composing() {
+            if self.mode == InputMode::Chinese {
+                let raw = self.take_composing_reset(false);
+                self.mode = InputMode::English;
+                return KeyAction::Commit {
+                    text: raw,
+                    learn_keys: None,
+                    learn_text: None,
+                };
+            }
+            self.mode = InputMode::Chinese;
+            self.keys.make_ascii_lowercase();
+            self.clear_candidates();
+            return KeyAction::UpdateComposition { need_convert: true };
+        }
+        self.mode = match self.mode {
+            InputMode::Chinese => InputMode::English,
+            InputMode::English => InputMode::Chinese,
+        };
+        KeyAction::ConsumedNoChange
+    }
+
+    /// The pending press came from the configured Shift key and (with `check_hold`) was released
+    /// within the tap time limit.
+    fn shift_release_qualifies(&self, check_hold: bool) -> bool {
+        let side_ok = match self.shift_toggle_key {
+            ShiftToggleKey::Both => true,
+            ShiftToggleKey::Left => self.shift_side == Some(ShiftSide::Left),
+            ShiftToggleKey::Right => self.shift_side == Some(ShiftSide::Right),
+        };
+        let hold_ok = !check_hold
+            || match (self.shift_tap_max_hold, self.shift_down_at) {
+                (Some(max), Some(at)) => at.elapsed() <= max,
+                _ => true,
+            };
+        side_ok && hold_ok
     }
 
     fn active_view_start(&self) -> usize {
@@ -1194,7 +1518,11 @@ impl SessionController {
         self.choices.get(abs).cloned()
     }
 
-    fn apply_choice(&mut self, choice: WireCandidate) -> KeyAction {
+    fn apply_choice(&mut self, mut choice: WireCandidate) -> KeyAction {
+        if self.is_v_mode() {
+            // Number / quick candidates always stand for the whole `v…` input.
+            choice.consumed_len = self.keys.len();
+        }
         if !self.is_english_composing()
             && choice.consumed_len > 0
             && choice.consumed_len < self.keys.len()
@@ -1205,6 +1533,7 @@ impl SessionController {
             self.locked_segments.push(LockedSegment {
                 text: choice.text,
                 raw_keys: raw_part,
+                keys_len_after: rest.len(),
             });
             self.keys = rest;
             self.clear_candidates();
@@ -1235,6 +1564,32 @@ impl SessionController {
             learn_keys,
             learn_text,
         }
+    }
+
+    /// Commits `locked text + full-span Chinese candidate + suffix` (the highlighted candidate when
+    /// it covers every remaining key), learning the Chinese part like a punctuation commit.
+    /// Returns `None` when no Chinese candidate covers the remaining keys.
+    fn commit_full_chinese_with_suffix(&mut self, suffix: char) -> Option<KeyAction> {
+        let full_choice = self
+            .active_choice_at(self.selected)
+            .filter(|c| c.consumed_len >= self.keys.len())
+            .or_else(|| {
+                self.choices
+                    .iter()
+                    .find(|c| c.consumed_len >= self.keys.len())
+                    .cloned()
+            })
+            .filter(|c| !c.text.is_ascii())?;
+        let full_keys = format!("{}{}", self.locked_raw_keys(), self.keys);
+        let full_text = format!("{}{}", self.locked_text(), full_choice.text);
+        let _ = self.take_composing_reset(false);
+        let mut text = full_text.clone();
+        text.push(suffix);
+        Some(KeyAction::Commit {
+            text,
+            learn_keys: Some(full_keys),
+            learn_text: Some(full_text),
+        })
     }
 
     fn append_english_connector(&mut self, ch: char) -> KeyAction {
@@ -1269,6 +1624,8 @@ impl SessionController {
         }
         match ch {
             '.' => prev.is_none() || prev.is_some_and(|c| is_ascii_ident_prev(c) || c.is_whitespace()),
+            // Thousands separators: `1,000`.
+            ',' => prev.is_some_and(|c| c.is_ascii_digit()),
             ':' | '_' | '^' | '<' | '>' | '[' | ']' => prev.is_some_and(is_ascii_ident_prev),
             '\'' => prev.is_some_and(|c| c.is_ascii_alphabetic()),
             _ => false,
@@ -1292,7 +1649,9 @@ impl SessionController {
         raw
     }
 
-    fn map_punct(&mut self, ch: char) -> Option<&'static str> {
+    /// Chinese punctuation for `ch`; quotes open or close depending on `prev`, the character right
+    /// before them.
+    fn map_punct(&self, ch: char, prev: Option<char>) -> Option<&'static str> {
         match ch {
             ',' => Some("，"),
             '.' => Some("。"),
@@ -1309,19 +1668,55 @@ impl SessionController {
             '\\' => Some("、"),
             '^' => Some("……"),
             '_' => Some("——"),
-            '"' => {
-                let out = if self.open_double_quote { "“" } else { "”" };
-                self.open_double_quote = !self.open_double_quote;
-                Some(out)
-            }
-            '\'' => {
-                let out = if self.open_single_quote { "‘" } else { "’" };
-                self.open_single_quote = !self.open_single_quote;
-                Some(out)
-            }
+            '"' => Some(if quote_opens('"', prev) { "“" } else { "”" }),
+            '\'' => Some(if quote_opens('\'', prev) { "‘" } else { "’" }),
             _ => None,
         }
     }
+}
+
+/// Whether a Chinese quote typed after `prev` opens: at the start of a line, after whitespace, an
+/// opening bracket or quote, or a colon / enumeration comma (`说：“`, `“甲”、“乙”`). Right after
+/// the same opening quote it closes, so `""` types an empty pair `“”`; anywhere else it closes.
+fn quote_opens(quote: char, prev: Option<char>) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    if (quote == '"' && p == '“') || (quote == '\'' && p == '‘') {
+        return false;
+    }
+    p.is_whitespace()
+        || matches!(
+            p,
+            '(' | '['
+                | '{'
+                | '<'
+                | '（'
+                | '［'
+                | '｛'
+                | '〈'
+                | '《'
+                | '【'
+                | '〔'
+                | '〖'
+                | '「'
+                | '『'
+                | '“'
+                | '‘'
+                | '：'
+                | ':'
+                | '、'
+        )
+}
+
+/// `v` + digits with at most one `.` (`v123`, `v3.14`); mirrors `ime_core::quick::is_v_mode`.
+fn is_v_mode_keys(keys: &str) -> bool {
+    let Some(rest) = keys.strip_prefix('v') else {
+        return false;
+    };
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && rest.bytes().filter(|&b| b == b'.').count() <= 1
 }
 
 #[inline]

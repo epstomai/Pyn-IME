@@ -55,6 +55,7 @@ mod tests {
                 model_loaded: true,
                 reranker_loaded: true,
                 learning_enabled: true,
+                user_dict_warning: None,
             };
             write_frame(&mut srv, &resp).unwrap();
             let req2: IpcRequest = read_frame(&mut srv).unwrap();
@@ -72,6 +73,7 @@ mod tests {
                 model_loaded: true,
                 reranker_loaded: true,
                 learning_enabled: true,
+                user_dict_warning: None,
             }
         );
         let ack = client.request(&IpcRequest::Shutdown).unwrap();
@@ -174,9 +176,9 @@ mod tests {
             }
         );
 
-        // Paired quotes alternate open/close cleanly.
+        // Chinese quotes open after whitespace and close after text.
         assert_eq!(
-            s.handle_key(KeyEvent::Char('"'), shift),
+            s.handle_key_with_context(KeyEvent::Char('"'), shift, Some(' ')),
             KeyAction::Commit {
                 text: "“".into(),
                 learn_keys: None,
@@ -184,7 +186,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s.handle_key(KeyEvent::Char('"'), shift),
+            s.handle_key_with_context(KeyEvent::Char('"'), shift, Some('好')),
             KeyAction::Commit {
                 text: "”".into(),
                 learn_keys: None,
@@ -493,8 +495,9 @@ mod tests {
         );
         assert!(!s.is_composing());
 
-        // Multi-candidate English completions (`Hel` -> `["Hel", "Hello", "Help"]`):
-        // digits within candidate range pick completion, out-of-range digits commit `Hel6`.
+        // Multi-candidate English completions (`Hel` -> `["Hel", "Hello", "Help"]`): digits are
+        // never selection keys there (they would swallow the digit: `Win10` -> `Win0`), so in-range
+        // and out-of-range digits alike commit `raw + digit`.
         s.handle_key(KeyEvent::UpperChar('H'), shift);
         s.handle_key(KeyEvent::Char('e'), none);
         s.handle_key(KeyEvent::Char('l'), none);
@@ -508,6 +511,34 @@ mod tests {
             }
         );
         assert!(!s.is_composing());
+
+        // In-range digit with several completions (`Win` -> `Window`, `Windows`, ...) keeps the
+        // digit: `Win` + `3` commits `Win3`, and the following `2` passes through -> `Win32`.
+        s.handle_key(KeyEvent::UpperChar('W'), shift);
+        s.handle_key(KeyEvent::Char('i'), none);
+        s.handle_key(KeyEvent::Char('n'), none);
+        assert!(s.current_page().2.len() >= 3);
+        assert_eq!(
+            s.handle_key(KeyEvent::Digit(3), none),
+            KeyAction::Commit {
+                text: "Win3".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
+        assert!(!s.is_composing());
+        assert!(!s.should_consume(KeyEvent::Digit(2), none));
+        s.handle_key(KeyEvent::UpperChar('H'), shift);
+        s.handle_key(KeyEvent::Char('e'), none);
+        s.handle_key(KeyEvent::Char('l'), none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Digit(1), none),
+            KeyAction::Commit {
+                text: "Hel1".into(),
+                learn_keys: None,
+                learn_text: None,
+            }
+        );
 
         // Chinese candidates must NOT commit raw pinyin when pressing an out-of-range digit.
         s.handle_key(KeyEvent::Char('w'), none);
@@ -526,6 +557,113 @@ mod tests {
         assert_eq!(s.commit_raw_for_passthrough(), Some("wo".into()));
         assert!(!s.is_composing());
         assert_eq!(s.commit_raw_for_passthrough(), None);
+    }
+
+    #[test]
+    fn backspace_after_lock_deletes_newer_keys_before_unlocking() {
+        use crate::protocol::{WireCandidate, WireCandidateKind};
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+        for ch in "jintiantianqi".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_rich_candidates(
+            vec![
+                WireCandidate { text: "今天天气".into(), consumed_len: 13, kind: WireCandidateKind::Full },
+                WireCandidate { text: "今天".into(), consumed_len: 7, kind: WireCandidateKind::PrefixWord },
+            ],
+            Some("jin'tian'tian'qi".into()),
+            None,
+            3,
+        );
+        // Lock the prefix word `今天`, leaving `tianqi`.
+        assert_eq!(
+            s.handle_key(KeyEvent::Digit(2), none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.locked_text(), "今天");
+        assert_eq!(s.keys(), "tianqi");
+
+        // Keep typing, with a typo at the end.
+        for ch in "hap".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        assert_eq!(s.inline_preedit(), "今天tianqihap");
+
+        // Backspace deletes the newest letters first and keeps `今天` locked.
+        assert_eq!(
+            s.handle_key(KeyEvent::Backspace, none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.locked_text(), "今天");
+        assert_eq!(s.keys(), "tianqiha");
+        s.handle_key(KeyEvent::Backspace, none);
+        s.handle_key(KeyEvent::Backspace, none);
+        assert_eq!(s.keys(), "tianqi");
+        assert!(s.has_locked());
+
+        // Back to the state right after locking: Backspace now undoes the lock.
+        assert_eq!(
+            s.handle_key(KeyEvent::Backspace, none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert!(!s.has_locked());
+        assert_eq!(s.keys(), "jintiantianqi");
+    }
+
+    #[test]
+    fn chat_marks_after_pinyin_keep_conversion_but_email_at_keeps_letters() {
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+
+        // `haode` + `~` commits the conversion plus the mark and learns only the Chinese part.
+        for ch in "haode".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec!["好的".into(), "号的".into()]);
+        assert_eq!(
+            s.handle_key(KeyEvent::RawChar('~'), none),
+            KeyAction::Commit {
+                text: "好的~".into(),
+                learn_keys: Some("haode".into()),
+                learn_text: Some("好的".into()),
+            }
+        );
+        assert!(!s.is_composing());
+
+        // `#huati` + `#` -> `话题#` (the leading `#` was typed while idle).
+        for ch in "huati".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec!["话题".into()]);
+        assert_eq!(
+            s.handle_key(KeyEvent::RawChar('#'), none),
+            KeyAction::Commit {
+                text: "话题#".into(),
+                learn_keys: Some("huati".into()),
+                learn_text: Some("话题".into()),
+            }
+        );
+
+        // `zhangsan` + `@` keeps the typed letters for e-mail addresses.
+        for ch in "zhangsan".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec!["张三".into()]);
+        match s.handle_key(KeyEvent::RawChar('@'), none) {
+            KeyAction::Commit { text, .. } => assert_eq!(text, "zhangsan@"),
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        // Without a Chinese candidate (non-pinyin keys), `~` still commits the typed letters.
+        for ch in "xyz".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        s.set_candidates(vec!["xyz".into()]);
+        match s.handle_key(KeyEvent::RawChar('~'), none) {
+            KeyAction::Commit { text, .. } => assert_eq!(text, "xyz~"),
+            other => panic!("unexpected action {other:?}"),
+        }
     }
 
     #[test]
@@ -663,8 +801,22 @@ mod tests {
             learning_enabled: false,
             cs_ai_boost: false,
             auto_check_updates: true,
+            learning_paused: true,
+            fuzzy_rules: vec![
+                " Z_ZH ".into(),
+                "an_ang".into(),
+                "bogus".into(),
+                "z_zh".into(),
+            ],
+            typo_correction: true,
+            quick_input: false,
+            custom_phrases: false,
+            shift_toggle_key: crate::config::ShiftToggleKey::Left,
+            semicolon_quote_select: true,
+            comma_period_paging: true,
         };
         let norm = raw.normalized();
+        assert_eq!(norm.fuzzy_rules, vec!["an_ang".to_string(), "z_zh".to_string()]);
         assert_eq!(norm.font_family, "MiSans");
         assert_eq!(norm.accent_color, "#7C3AED");
         assert_eq!(norm.font_size, 22);
@@ -1033,13 +1185,13 @@ mod tests {
             KeyAction::Commit { text: "《".into(), learn_keys: None, learn_text: None }
         );
 
-        // `don't` emits ASCII `'` without flipping paired Chinese single quotes `‘’`.
+        // `don't` emits ASCII `'`; Chinese single quotes open after whitespace, close after text.
         assert_eq!(
             s.handle_key_with_context(KeyEvent::Char('\''), none, Some('n')),
             KeyAction::Commit { text: "'".into(), learn_keys: None, learn_text: None }
         );
         assert_eq!(
-            s.handle_key_with_context(KeyEvent::Char('\''), none, Some('说')),
+            s.handle_key_with_context(KeyEvent::Char('\''), none, Some(' ')),
             KeyAction::Commit { text: "‘".into(), learn_keys: None, learn_text: None }
         );
         assert_eq!(
@@ -1395,7 +1547,7 @@ mod tests {
             (KeyEvent::Char('^'), shift, Some('2'), "……"),
             (KeyEvent::Char('<'), shift, Some('c'), "《"),
             (KeyEvent::Char('>'), shift, Some('T'), "》"),
-            (KeyEvent::Char('\''), none, Some('n'), "‘"),
+            (KeyEvent::Char('\''), none, Some(' '), "‘"),
             (KeyEvent::Char('\''), none, Some('n'), "’"),
             (KeyEvent::RawChar('['), none, Some('r'), "【"),
             (KeyEvent::RawChar(']'), none, Some('0'), "】"),
@@ -1489,5 +1641,527 @@ mod tests {
         assert!(!s.toggle_chinese_punct());
         assert!(!s.chinese_punct());
         assert!(!s.force_chinese_punct());
+    }
+
+    fn plain_commit(text: &str) -> KeyAction {
+        KeyAction::Commit {
+            text: text.into(),
+            learn_keys: None,
+            learn_text: None,
+        }
+    }
+
+    fn learned_commit(text: &str, keys: &str, learned: &str) -> KeyAction {
+        KeyAction::Commit {
+            text: text.into(),
+            learn_keys: Some(keys.into()),
+            learn_text: Some(learned.into()),
+        }
+    }
+
+    fn type_keys(s: &mut SessionController, keys: &str) {
+        for ch in keys.chars() {
+            s.handle_key(KeyEvent::Char(ch), KeyModifiers::default());
+        }
+    }
+
+    #[test]
+    fn context_quotes_and_halfwidth_punct_after_digits() {
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Quotes always need the character before the caret, even when forced; `,` only for
+        // smart English punctuation.
+        assert!(s.needs_idle_punct_context(KeyEvent::Char('"'), shift));
+        assert!(s.needs_idle_punct_context(KeyEvent::Char(','), none));
+        s.set_force_chinese_punct(true);
+        assert!(s.needs_idle_punct_context(KeyEvent::Char('\''), none));
+        assert!(!s.needs_idle_punct_context(KeyEvent::Char(','), none));
+        s.set_force_chinese_punct(false);
+
+        // Open at the line start, after whitespace, opening brackets / quotes and `：` / `、`.
+        for prev in [
+            None,
+            Some('\n'),
+            Some(' '),
+            Some('　'),
+            Some('（'),
+            Some('《'),
+            Some('‘'),
+            Some('：'),
+            Some('、'),
+        ] {
+            assert_eq!(
+                s.handle_key_with_context(KeyEvent::Char('"'), shift, prev),
+                plain_commit("“"),
+                "after {prev:?}"
+            );
+        }
+        // Close after text, digits and closing / sentence punctuation.
+        for prev in [Some('好'), Some('a'), Some('3'), Some('。'), Some('）'), Some('”')] {
+            assert_eq!(
+                s.handle_key_with_context(KeyEvent::Char('"'), shift, prev),
+                plain_commit("”"),
+                "after {prev:?}"
+            );
+        }
+        // `""` types an empty pair; a single quote nests inside a double quote.
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char('"'), shift, Some('“')),
+            plain_commit("”")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char('\''), none, Some('“')),
+            plain_commit("‘")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char('\''), none, Some('字')),
+            plain_commit("’")
+        );
+        // No alternation: the same context always gives the same quote.
+        for _ in 0..2 {
+            assert_eq!(
+                s.handle_key_with_context(KeyEvent::Char('"'), shift, Some(' ')),
+                plain_commit("“")
+            );
+        }
+
+        // A quote typed right after pinyin closes it: `nihao` + `"` -> `你好”`.
+        type_keys(&mut s, "nihao");
+        s.set_candidates(vec!["你好".into()]);
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('"'), shift),
+            learned_commit("你好”", "nihao", "你好")
+        );
+
+        // `,` and `.` after a digit stay halfwidth (`1,000`, `3.14`); after text `,` maps.
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, Some('1')),
+            plain_commit(",")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char('.'), none, Some('3')),
+            plain_commit(".")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, Some('好')),
+            plain_commit("，")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, Some('a')),
+            plain_commit("，")
+        );
+        // Without host context, a digit typed through the IME still counts; a Backspace forgets it.
+        s.on_focus_change();
+        s.note_passthrough_key(KeyEvent::Digit(1), none);
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, None),
+            plain_commit(",")
+        );
+        s.note_passthrough_key(KeyEvent::Digit(1), none);
+        assert_eq!(s.handle_key(KeyEvent::Backspace, none), KeyAction::PassThrough);
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, None),
+            plain_commit("，")
+        );
+        // Smart English punctuation off, or the forced Chinese lock, keep `，` / `。`.
+        s.set_smart_english_punct(false);
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, Some('1')),
+            plain_commit("，")
+        );
+        s.set_smart_english_punct(true);
+        s.set_force_chinese_punct(true);
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char(','), none, Some('1')),
+            plain_commit("，")
+        );
+        assert_eq!(
+            s.handle_key_with_context(KeyEvent::Char('.'), none, Some('1')),
+            plain_commit("。")
+        );
+    }
+
+    #[test]
+    fn semicolon_quote_selection_and_comma_period_paging() {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let cands = || -> Vec<String> {
+            ["是", "时", "事", "市", "使", "世", "室"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
+        let mut s = SessionController::new();
+        assert!(!s.semicolon_quote_select());
+        assert!(!s.comma_period_paging());
+
+        // Off (default): `;` / `,` commit the highlighted candidate plus punctuation, `'` separates.
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        assert_eq!(
+            s.handle_key(KeyEvent::Char(';'), none),
+            learned_commit("是；", "shi", "是")
+        );
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        assert_eq!(
+            s.handle_key(KeyEvent::Char(','), none),
+            learned_commit("是，", "shi", "是")
+        );
+        type_keys(&mut s, "xian");
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('\''), none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.keys(), "xian'");
+        s.handle_key(KeyEvent::Escape, none);
+
+        // On: `;` / `'` pick the 2nd / 3rd candidate of the current page.
+        s.set_semicolon_quote_select(true);
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        assert_eq!(
+            s.handle_key(KeyEvent::Char(';'), none),
+            learned_commit("时", "shi", "时")
+        );
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('\''), none),
+            learned_commit("事", "shi", "事")
+        );
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        s.handle_key(KeyEvent::PageDown, none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Char(';'), none),
+            learned_commit("室", "shi", "室")
+        );
+        // Too few candidates: nothing happens, and `'` no longer separates syllables.
+        type_keys(&mut s, "xian");
+        s.set_candidates(vec!["先".into()]);
+        assert_eq!(s.handle_key(KeyEvent::Char('\''), none), KeyAction::ConsumedNoChange);
+        assert_eq!(s.keys(), "xian");
+        s.handle_key(KeyEvent::Escape, none);
+        // English composing keeps `'` as an apostrophe (`Don't`).
+        s.handle_key(KeyEvent::UpperChar('D'), shift);
+        type_keys(&mut s, "on");
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('\''), none),
+            KeyAction::UpdateComposition {
+                need_convert: false
+            }
+        );
+        assert_eq!(s.keys(), "Don'");
+        s.handle_key(KeyEvent::Escape, none);
+
+        // comma_period_paging: `.` / `,` turn the pages instead of committing.
+        s.set_comma_period_paging(true);
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands());
+        let page_turn = KeyAction::UpdateComposition {
+            need_convert: false,
+        };
+        assert_eq!(s.handle_key(KeyEvent::Char('.'), none), page_turn);
+        assert_eq!(s.current_page().0, 1);
+        assert_eq!(s.handle_key(KeyEvent::Char('.'), none), page_turn);
+        assert_eq!(s.current_page().0, 1);
+        assert_eq!(s.handle_key(KeyEvent::Char(','), none), page_turn);
+        assert_eq!(s.current_page().0, 0);
+        assert!(s.is_composing());
+        s.handle_key(KeyEvent::Escape, none);
+        // Without Chinese candidates `.` still continues an identifier (`config.json`).
+        type_keys(&mut s, "config");
+        s.set_candidates(vec!["config".into()]);
+        assert_eq!(s.handle_key(KeyEvent::Char('.'), none), page_turn);
+        assert_eq!(s.keys(), "config.");
+        s.handle_key(KeyEvent::Escape, none);
+
+        // Both settings come from the config.
+        let mut cfg = crate::config::ImeConfig::default();
+        s.apply_config(&cfg, None);
+        assert!(!s.semicolon_quote_select() && !s.comma_period_paging());
+        cfg.semicolon_quote_select = true;
+        cfg.comma_period_paging = true;
+        s.apply_config(&cfg, None);
+        assert!(s.semicolon_quote_select() && s.comma_period_paging());
+    }
+
+    #[test]
+    fn v_mode_digits_are_input_and_v_words_still_spell() {
+        use crate::protocol::{WireCandidate, WireCandidateKind};
+        let none = KeyModifiers::default();
+        let mut s = SessionController::new();
+
+        // `v` + digits: digits (also from the keypad) and one `.` are input, not selection keys.
+        assert_eq!(
+            s.handle_key(KeyEvent::Char('v'), none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        s.set_candidates(vec!["v".into()]);
+        for (ev, keys) in [
+            (KeyEvent::Digit(3), "v3"),
+            (KeyEvent::Char('.'), "v3."),
+            (KeyEvent::Digit(1), "v3.1"),
+            (KeyEvent::RawChar('4'), "v3.14"),
+        ] {
+            assert!(s.should_consume(ev, none));
+            assert_eq!(
+                s.handle_key(ev, none),
+                KeyAction::UpdateComposition { need_convert: true }
+            );
+            assert_eq!(s.keys(), keys);
+            assert!(s.is_v_mode());
+            assert!(!s.is_english_composing());
+        }
+        assert_eq!(s.panel_preedit(), "v3.14");
+        // A second `.` is ignored.
+        assert_eq!(s.handle_key(KeyEvent::Char('.'), none), KeyAction::ConsumedNoChange);
+        assert_eq!(s.keys(), "v3.14");
+        // Space commits the highlighted server candidate for the whole input (even one that
+        // claims a shorter span); the server decides not to learn it.
+        s.set_rich_candidates(
+            vec![
+                WireCandidate {
+                    text: "3.14".into(),
+                    consumed_len: 5,
+                    kind: WireCandidateKind::Full,
+                },
+                WireCandidate {
+                    text: "三点一四".into(),
+                    consumed_len: 2,
+                    kind: WireCandidateKind::Full,
+                },
+            ],
+            None,
+            None,
+            0,
+        );
+        s.handle_key(KeyEvent::Down, none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Space, none),
+            learned_commit("三点一四", "v3.14", "三点一四")
+        );
+        assert!(!s.is_composing());
+
+        // Enter commits the raw input; `0` is input too.
+        s.handle_key(KeyEvent::Char('v'), none);
+        s.handle_key(KeyEvent::Digit(1), none);
+        s.handle_key(KeyEvent::Digit(0), none);
+        assert_eq!(s.keys(), "v10");
+        assert_eq!(s.handle_key(KeyEvent::Enter, none), plain_commit("v10"));
+        // ... also with the decimal point: `v3.14` + Enter is `v3.14`.
+        s.handle_key(KeyEvent::Char('v'), none);
+        for ev in [
+            KeyEvent::Digit(3),
+            KeyEvent::Char('.'),
+            KeyEvent::Digit(1),
+            KeyEvent::Digit(4),
+        ] {
+            s.handle_key(ev, none);
+        }
+        assert_eq!(s.keys(), "v3.14");
+        assert_eq!(s.handle_key(KeyEvent::Enter, none), plain_commit("v3.14"));
+
+        // Backspace back to `v` leaves v mode.
+        s.handle_key(KeyEvent::Char('v'), none);
+        s.handle_key(KeyEvent::Digit(5), none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Backspace, none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.keys(), "v");
+        assert!(!s.is_v_mode());
+        s.handle_key(KeyEvent::Escape, none);
+
+        // Words starting with `v` are unaffected: `very` spells on, and a digit after the
+        // ASCII-only `vip` still commits `vip1`.
+        type_keys(&mut s, "very");
+        assert_eq!(s.keys(), "very");
+        assert!(!s.is_v_mode());
+        s.handle_key(KeyEvent::Escape, none);
+        type_keys(&mut s, "vip");
+        s.set_candidates(vec!["vip".into()]);
+        assert_eq!(s.handle_key(KeyEvent::Digit(1), none), plain_commit("vip1"));
+        // `.` right after `v` (no digits yet) is no v mode: `v.s.` stays an English
+        // abbreviation.
+        type_keys(&mut s, "v");
+        s.set_candidates(vec!["v".into()]);
+        s.handle_key(KeyEvent::Char('.'), none);
+        type_keys(&mut s, "s");
+        s.handle_key(KeyEvent::Char('.'), none);
+        assert_eq!(s.keys(), "v.s.");
+        assert!(!s.is_v_mode());
+        assert!(s.is_english_composing());
+    }
+
+    #[test]
+    fn screen_fitted_pages_limit_selection_and_paging() {
+        let none = KeyModifiers::default();
+        let mut s = SessionController::new();
+        let cands: Vec<String> = ["是", "时", "事", "市", "使", "世", "室", "式"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands.clone());
+        // The UI fits 3 + 4 + 1 candidates on its pages.
+        s.set_page_starts(Some(vec![0, 3, 7]));
+        assert_eq!(s.current_page(), (0, 3, &cands[0..3], 0));
+        // A digit beyond what the page shows does nothing.
+        assert_eq!(s.handle_key(KeyEvent::Digit(4), none), KeyAction::ConsumedNoChange);
+        // Paging follows the fitted pages.
+        s.handle_key(KeyEvent::PageDown, none);
+        assert_eq!(s.current_page(), (1, 3, &cands[3..7], 0));
+        s.handle_key(KeyEvent::PageDown, none);
+        assert_eq!(s.current_page(), (2, 3, &cands[7..8], 0));
+        s.handle_key(KeyEvent::PageUp, none);
+        assert_eq!(s.current_page().0, 1);
+        // Arrow keys cross page boundaries.
+        s.handle_key(KeyEvent::Left, none);
+        assert_eq!(s.current_page(), (0, 3, &cands[0..3], 2));
+        // Digit 4 on the second page picks its 4th item.
+        s.handle_key(KeyEvent::PageDown, none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Digit(4), none),
+            learned_commit("室", "shi", "室")
+        );
+
+        // Invalid layouts are ignored; new candidates reset to fixed pages.
+        type_keys(&mut s, "shi");
+        s.set_candidates(cands.clone());
+        s.set_page_starts(Some(vec![0, 6]));
+        assert_eq!(s.current_page().2.len(), 5);
+        s.set_page_starts(Some(vec![1, 3]));
+        assert_eq!(s.current_page().2.len(), 5);
+        s.set_page_starts(Some(vec![0, 2, 5]));
+        assert_eq!(s.current_page().2.len(), 2);
+        s.set_candidates(cands.clone());
+        assert_eq!(s.current_page().2.len(), 5);
+
+        // Mouse picks go through the digit path and only reach shown candidates.
+        s.set_page_starts(Some(vec![0, 2, 5]));
+        assert_eq!(s.pick_on_page(2), KeyAction::ConsumedNoChange);
+        assert_eq!(s.highlighted_candidate().as_deref(), Some("是"));
+        assert_eq!(s.pick_on_page(1), learned_commit("时", "shi", "时"));
+        assert_eq!(s.pick_on_page(0), KeyAction::ConsumedNoChange);
+    }
+
+    #[test]
+    fn shift_tap_side_hold_limit_and_mouse_cancel() {
+        use crate::config::ShiftToggleKey;
+        use crate::session::ShiftSide;
+        use std::time::Duration;
+
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let tap = |s: &mut SessionController, side: Option<ShiftSide>| {
+            s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+            if let Some(side) = side {
+                s.note_shift_side(side);
+            }
+            s.take_preserved_shift_tap()
+        };
+        let mut s = SessionController::new();
+
+        // Default: either Shift toggles.
+        assert_eq!(tap(&mut s, Some(ShiftSide::Right)), Some(KeyAction::ConsumedNoChange));
+        assert_eq!(s.mode(), InputMode::English);
+        assert_eq!(tap(&mut s, Some(ShiftSide::Left)), Some(KeyAction::ConsumedNoChange));
+        assert_eq!(s.mode(), InputMode::Chinese);
+
+        // Left only: the right Shift, and presses whose side is unknown, do nothing.
+        s.set_shift_toggle_key(ShiftToggleKey::Left);
+        assert_eq!(tap(&mut s, Some(ShiftSide::Right)), None);
+        assert_eq!(tap(&mut s, None), None);
+        assert_eq!(s.mode(), InputMode::Chinese);
+        assert_eq!(tap(&mut s, Some(ShiftSide::Left)), Some(KeyAction::ConsumedNoChange));
+        assert_eq!(s.mode(), InputMode::English);
+        // The key-up path checks the side too.
+        s.set_shift_toggle_key(ShiftToggleKey::Right);
+        s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+        s.note_shift_side(ShiftSide::Left);
+        assert_eq!(s.handle_key(KeyEvent::ShiftUp, none), KeyAction::PassThrough);
+        s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+        s.note_shift_side(ShiftSide::Right);
+        assert_eq!(s.handle_key(KeyEvent::ShiftUp, none), KeyAction::ConsumedNoChange);
+        assert_eq!(s.mode(), InputMode::Chinese);
+        s.set_shift_toggle_key(ShiftToggleKey::Both);
+
+        // A mouse click while Shift is held (Shift+click selection) cancels the tap.
+        s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+        s.cancel_shift_tap();
+        assert_eq!(s.take_preserved_shift_tap(), None);
+        assert_eq!(s.mode(), InputMode::Chinese);
+        // ... and the next clean tap works again.
+        assert_eq!(tap(&mut s, None), Some(KeyAction::ConsumedNoChange));
+        assert_eq!(s.mode(), InputMode::English);
+        assert_eq!(tap(&mut s, None), Some(KeyAction::ConsumedNoChange));
+
+        // Holding Shift longer than the limit is not a tap; a quick tap still is.
+        s.set_shift_tap_max_hold(Some(Duration::from_millis(200)));
+        s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.take_preserved_shift_tap(), None);
+        assert_eq!(s.mode(), InputMode::Chinese);
+        assert_eq!(tap(&mut s, None), Some(KeyAction::ConsumedNoChange));
+        assert_eq!(s.mode(), InputMode::English);
+        // A dropped key-up (recovered on the next key) cannot be timed and still toggles.
+        s.note_test_key_with_repeat(KeyEvent::ShiftDown, shift, false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            s.consume_dropped_shift_tap(KeyEvent::Char('a'), none),
+            Some(KeyAction::ConsumedNoChange)
+        );
+        assert_eq!(s.mode(), InputMode::Chinese);
+    }
+
+    #[test]
+    fn undo_flag_highlight_and_refresh_helpers() {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let mut s = SessionController::new();
+        type_keys(&mut s, "wo");
+        s.set_candidates(vec!["我".into(), "窝".into()]);
+        assert_eq!(s.highlighted_candidate().as_deref(), Some("我"));
+        s.handle_key(KeyEvent::Right, none);
+        assert_eq!(s.highlighted_candidate().as_deref(), Some("窝"));
+        // Refresh after forgetting a word re-decodes Chinese ...
+        assert_eq!(
+            s.refresh_action(),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.handle_key(KeyEvent::Space, none), learned_commit("窝", "wo", "窝"));
+        assert_eq!(s.refresh_action(), KeyAction::ConsumedNoChange);
+        // A commit arms the Backspace undo until something clears it.
+        assert!(s.undo_armed());
+        s.clear_pending_undo();
+        assert!(!s.undo_armed());
+        assert!(!s.should_undo_on_passthrough_key(KeyEvent::Backspace, none));
+        // ... and re-suggests English words.
+        s.handle_key(KeyEvent::UpperChar('H'), shift);
+        type_keys(&mut s, "el");
+        let _ = s.take_english_suggest_needed();
+        assert_eq!(
+            s.refresh_action(),
+            KeyAction::UpdateComposition {
+                need_convert: false
+            }
+        );
+        assert!(s.take_english_suggest_needed());
     }
 }

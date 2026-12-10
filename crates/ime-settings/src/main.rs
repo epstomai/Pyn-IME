@@ -3,28 +3,38 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod actions;
+mod dict;
+mod nav;
+mod pages;
+mod service;
+mod snapshot;
+mod sys;
+mod ui;
+mod window;
+
 use std::collections::HashSet;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ime_ipc::config::{
-    accent_highlight, format_hex_color, parse_hex_color, CandidateLayout, HighlightStyle, ImeConfig, ThemeMode,
-    ACCENT_PRESETS,
+    accent_highlight, data_dir, format_hex_color, parse_hex_color, CandidateLayout, HighlightStyle, ImeConfig,
+    ShiftToggleKey, ThemeMode, ACCENT_PRESETS, FUZZY_RULES, SERVER_LOG_FILE, USER_DICT_FILE,
 };
-use ime_ipc::pipe::{to_wide_null, NamedPipeClient};
-use ime_ipc::protocol::{IpcRequest, IpcResponse, DEFAULT_PIPE_NAME};
+use ime_ipc::pipe::to_wide_null;
+use ime_ipc::protocol::{IpcRequest, IpcResponse};
 use ime_ipc::updater::{
     check_for_update_and_save, default_update_state_path, download_and_prepare_update,
     launch_update_installer, resolve_install_dir, unix_now, ReleaseInfo, UpdateState,
     CURRENT_VERSION, RELEASES_PAGE_URL,
 };
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE,
-    WPARAM,
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -32,20 +42,22 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, EnumFontFamiliesExW, GdiFlush, GetDC, GetDeviceCaps,
-    GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS,
-    GB2312_CHARSET, HDC, HFONT, LOGFONTW, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TEXTMETRICW, TRANSPARENT,
+    DrawTextW, EndPaint, EnumFontFamiliesExW, GdiFlush, GetDC, GetTextExtentPoint32W,
+    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, COLOR_BTNTEXT,
+    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_SWISS, GB2312_CHARSET, HDC, HFONT, LOGFONTW, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    SYS_COLOR_INDEX, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE,
@@ -53,24 +65,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetClientRect, GetMessageW, GetSystemMetrics, LoadCursorW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTCLIENT, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetMessageW, GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_SETHIGHCONTRAST,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{BOOL, PCWSTR};
+
+use actions::perform_action;
 
 const CLASS_NAME: &str = "PynSettingsWnd";
 const WINDOW_TITLE: &str = "Pyn 设置";
 const MUTEX_NAME: &str = r"Local\PynSettingsMutex_v1";
-const LOGICAL_W: i32 = 580;
-const LOGICAL_H: i32 = 944;
+/// Preferred client size when the window opens (logical px; shrunk to fit the work area).
+const INITIAL_W: i32 = 600;
+const INITIAL_H: i32 = 800;
+/// Smallest client size the window can be resized to (logical px).
+const MIN_W: i32 = 480;
+const MIN_H: i32 = 400;
 const WM_APP_UPDATE_EVENT: u32 = WM_APP + 1;
 const WM_APP_SHOW_UPDATE_PROMPT: u32 = WM_APP + 2;
+/// A `service` worker finished; drain `AppState::ipc_rx`.
+const WM_APP_IPC_DONE: u32 = WM_APP + 3;
+const TIMER_SERVICE_POLL: usize = 1;
+const TIMER_DICT_SEARCH: usize = 2;
 
 const CURATED_CJK_FONTS: &[&str] = &[
     "MiSans",
@@ -142,11 +167,27 @@ struct SettingsPalette {
     toggle_on_knob: Rgb,
     status_ok: Rgb,
     status_warn: Rgb,
+    /// Labels of disabled rows and controls.
+    text_disabled: Rgb,
+    /// Keyboard focus ring.
+    focus_ring: Rgb,
+    danger_bg: Rgb,
+    danger_hover_bg: Rgb,
+    danger_fg: Rgb,
+    /// Notice banners (service stopped, dictionary warnings).
+    warn_bg: Rgb,
+    warn_border: Rgb,
+    scroll_thumb: Rgb,
+    scroll_thumb_active: Rgb,
 }
 
 /// Settings-window chrome; a custom accent recolors toggles, the primary button and the
-/// active segment label so the whole window follows the chosen theme color.
-fn settings_palette(cfg: &ImeConfig) -> SettingsPalette {
+/// active segment label so the whole window follows the chosen theme color. A Windows contrast
+/// theme replaces all of it with system colors.
+fn settings_palette(cfg: &ImeConfig, high_contrast: bool) -> SettingsPalette {
+    if high_contrast {
+        return high_contrast_palette();
+    }
     let mut pal = base_settings_palette(cfg.theme);
     if let Some(accent) = cfg.accent_rgb() {
         let on_accent = ime_ipc::config::readable_on(accent);
@@ -157,8 +198,70 @@ fn settings_palette(cfg: &ImeConfig) -> SettingsPalette {
         pal.toggle_on_knob = Rgb(0xFF, 0xFF, 0xFF);
         pal.seg_active_fg =
             ime_ipc::config::ensure_contrast(accent, pal.seg_active_bg.into(), 4.5).into();
+        pal.focus_ring = ime_ipc::config::ensure_contrast(accent, pal.window_bg.into(), 3.0).into();
     }
     pal
+}
+
+/// `--high-contrast` snapshots use a fixed "high contrast black" scheme instead of the live
+/// system colors.
+static HC_SAMPLE_COLORS: AtomicBool = AtomicBool::new(false);
+
+fn high_contrast_palette() -> SettingsPalette {
+    let sample = HC_SAMPLE_COLORS.load(Ordering::Relaxed);
+    let c = |index: SYS_COLOR_INDEX, sample_color: Rgb| {
+        if sample {
+            sample_color
+        } else {
+            sys::sys_color(index)
+        }
+    };
+    let window = c(COLOR_WINDOW, Rgb(0x00, 0x00, 0x00));
+    let text = c(COLOR_WINDOWTEXT, Rgb(0xFF, 0xFF, 0xFF));
+    let btn = c(COLOR_BTNFACE, Rgb(0x00, 0x00, 0x00));
+    let btn_text = c(COLOR_BTNTEXT, Rgb(0xFF, 0xFF, 0xFF));
+    let hl = c(COLOR_HIGHLIGHT, Rgb(0x1A, 0xEB, 0xFF));
+    let hl_text = c(COLOR_HIGHLIGHTTEXT, Rgb(0x00, 0x00, 0x00));
+    let gray = c(COLOR_GRAYTEXT, Rgb(0x3F, 0xF2, 0x3F));
+    SettingsPalette {
+        window_bg: window,
+        card_bg: window,
+        card_border: text,
+        stage_bg: window,
+        stage_dot: window,
+        divider: text,
+        text_primary: text,
+        text_secondary: text,
+        text_muted: text,
+        seg_bg: window,
+        seg_border: text,
+        seg_active_bg: hl,
+        seg_active_fg: hl_text,
+        seg_hover_bg: window,
+        btn_bg: btn,
+        btn_border: btn_text,
+        btn_hover_bg: btn,
+        btn_fg: btn_text,
+        primary_bg: hl,
+        primary_hover_bg: hl,
+        primary_fg: hl_text,
+        toggle_off_bg: window,
+        toggle_off_border: text,
+        toggle_off_knob: text,
+        toggle_on_bg: hl,
+        toggle_on_knob: hl_text,
+        status_ok: text,
+        status_warn: text,
+        text_disabled: gray,
+        focus_ring: text,
+        danger_bg: hl,
+        danger_hover_bg: hl,
+        danger_fg: hl_text,
+        warn_bg: window,
+        warn_border: text,
+        scroll_thumb: text,
+        scroll_thumb_active: hl,
+    }
 }
 
 fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
@@ -172,7 +275,7 @@ fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
             divider: Rgb(0xF0, 0xF0, 0xF0),
             text_primary: Rgb(0x17, 0x17, 0x17),
             text_secondary: Rgb(0x52, 0x52, 0x52),
-            text_muted: Rgb(0x8A, 0x8A, 0x8A),
+            text_muted: Rgb(0x73, 0x73, 0x73),
             seg_bg: Rgb(0xF4, 0xF4, 0xF5),
             seg_border: Rgb(0xE4, 0xE4, 0xE7),
             seg_active_bg: Rgb(0xFF, 0xFF, 0xFF),
@@ -191,7 +294,16 @@ fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
             toggle_on_bg: Rgb(0x17, 0x17, 0x17),
             toggle_on_knob: Rgb(0xFF, 0xFF, 0xFF),
             status_ok: Rgb(0x16, 0xA3, 0x4A),
-            status_warn: Rgb(0xD9, 0x77, 0x06),
+            status_warn: Rgb(0xB4, 0x53, 0x09),
+            text_disabled: Rgb(0xB0, 0xB0, 0xB4),
+            focus_ring: Rgb(0x25, 0x63, 0xEB),
+            danger_bg: Rgb(0xDC, 0x26, 0x26),
+            danger_hover_bg: Rgb(0xB9, 0x1C, 0x1C),
+            danger_fg: Rgb(0xFF, 0xFF, 0xFF),
+            warn_bg: Rgb(0xFF, 0xFB, 0xEB),
+            warn_border: Rgb(0xFD, 0xE6, 0x8A),
+            scroll_thumb: Rgb(0xC8, 0xC8, 0xCC),
+            scroll_thumb_active: Rgb(0x8A, 0x8A, 0x8A),
         }
     } else {
         SettingsPalette {
@@ -203,7 +315,7 @@ fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
             divider: Rgb(0x1A, 0x1A, 0x1A),
             text_primary: Rgb(0xFA, 0xFA, 0xFA),
             text_secondary: Rgb(0xA3, 0xA3, 0xA3),
-            text_muted: Rgb(0x73, 0x73, 0x73),
+            text_muted: Rgb(0x8A, 0x8A, 0x8A),
             seg_bg: Rgb(0x14, 0x14, 0x14),
             seg_border: Rgb(0x26, 0x26, 0x26),
             seg_active_bg: Rgb(0x26, 0x26, 0x26),
@@ -223,6 +335,15 @@ fn base_settings_palette(theme: ThemeMode) -> SettingsPalette {
             toggle_on_knob: Rgb(0x0A, 0x0A, 0x0A),
             status_ok: Rgb(0x22, 0xC5, 0x5E),
             status_warn: Rgb(0xF5, 0x9E, 0x0B),
+            text_disabled: Rgb(0x4D, 0x4D, 0x4D),
+            focus_ring: Rgb(0x60, 0xA5, 0xFA),
+            danger_bg: Rgb(0xDC, 0x26, 0x26),
+            danger_hover_bg: Rgb(0xB9, 0x1C, 0x1C),
+            danger_fg: Rgb(0xFF, 0xFF, 0xFF),
+            warn_bg: Rgb(0x1C, 0x15, 0x05),
+            warn_border: Rgb(0x4A, 0x37, 0x0B),
+            scroll_thumb: Rgb(0x3A, 0x3A, 0x3A),
+            scroll_thumb_active: Rgb(0x6E, 0x6E, 0x6E),
         }
     }
 }
@@ -410,8 +531,10 @@ unsafe fn enumerate_fonts_for_charset(charset: u8) -> HashSet<String> {
     let mut set = HashSet::new();
     let hdc = GetDC(None);
     if !hdc.is_invalid() {
-        let mut lf = LOGFONTW::default();
-        lf.lfCharSet = windows::Win32::Graphics::Gdi::FONT_CHARSET(charset);
+        let lf = LOGFONTW {
+            lfCharSet: windows::Win32::Graphics::Gdi::FONT_CHARSET(charset),
+            ..Default::default()
+        };
         let _ = EnumFontFamiliesExW(
             hdc,
             &lf,
@@ -470,8 +593,70 @@ fn build_font_catalog() -> FontCatalog {
     }
 }
 
+/// Pages shown as tabs in the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Appearance,
+    Input,
+    Dict,
+    About,
+}
+
+impl Page {
+    const ALL: [Page; 4] = [Page::Appearance, Page::Input, Page::Dict, Page::About];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::Appearance => "外观",
+            Page::Input => "输入",
+            Page::Dict => "词库",
+            Page::About => "关于",
+        }
+    }
+
+    fn from_arg(arg: &str) -> Option<Page> {
+        match arg {
+            "appearance" => Some(Page::Appearance),
+            "input" => Some(Page::Input),
+            "dict" => Some(Page::Dict),
+            "about" => Some(Page::About),
+            _ => None,
+        }
+    }
+}
+
+/// Actions that ask before they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmKind {
+    ResetDefaults,
+    ClearDict,
+}
+
+impl ConfirmKind {
+    /// (title, explanation, confirm button)
+    fn texts(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            ConfirmKind::ResetDefaults => (
+                "恢复默认设置？",
+                "外观、字体、标点、快捷键、模糊音和快捷输入会恢复成默认值。\n「使用已学词」「暂停记录新词」「自动检查更新」保持不变，学到的词也不会删除。",
+                "恢复默认",
+            ),
+            ConfirmKind::ClearDict => (
+                "清空所有学到的词？",
+                "清空前会先自动备份，备份文件和词库在同一个文件夹里。清空后，候选顺序会回到刚安装时的样子。",
+                "清空",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlAction {
+    SetPage(Page),
     SetTheme(ThemeMode),
     SetLayout(CandidateLayout),
     SetHighlight(HighlightStyle),
@@ -495,11 +680,21 @@ enum ControlAction {
     ToggleSmartEnglishPunct,
     ToggleUnderscoreHalfwidth,
     ToggleShift,
+    SetShiftKey(ShiftToggleKey),
     ToggleInitialUpper,
     ToggleCaret,
     ToggleToast,
-    ToggleLearning,
+    ToggleSemicolonSelect,
+    ToggleCommaPaging,
     ToggleCsAiBoost,
+    /// Index into `FUZZY_RULES`.
+    ToggleFuzzy(usize),
+    ToggleTypoCorrection,
+    ToggleQuickInput,
+    ToggleCustomPhrases,
+    EditCustomPhrases,
+    ToggleLearning,
+    ToggleLearningPaused,
     ToggleAutoCheckUpdates,
     CheckUpdatesNow,
     OpenUpdateModal,
@@ -508,6 +703,27 @@ enum ControlAction {
     DismissUpdateVersion,
     OpenReleasePage,
     OpenUserDictLocation,
+    /// "打开位置" next to a dictionary warning.
+    OpenDictWarning,
+    OpenDataDir,
+    OpenServerLog,
+    StartService,
+    /// "启动服务" inside the word list (a separate focus stop from the banner's).
+    DictStartService,
+    DictRetry,
+    DictSearchBox,
+    DictClearSearch,
+    /// Row index on the current page.
+    DictToggleRow(usize),
+    DictToggleAll,
+    DictPrevPage,
+    DictNextPage,
+    DictDeleteSelected,
+    DictExport,
+    DictImport,
+    DictClear,
+    ConfirmOk,
+    ConfirmCancel,
     ResetDefaults,
     CloseWindow,
 }
@@ -545,6 +761,26 @@ struct UpdateShared {
 struct HitRegion {
     rect: RECT,
     action: ControlAction,
+    /// Selected option of a segmented group (arrow keys move from it).
+    active: bool,
+    /// Mouse hits only count inside this rect (the scroll viewport); empty = anywhere.
+    clip: RECT,
+}
+
+impl HitRegion {
+    fn new(rect: RECT, action: ControlAction) -> Self {
+        Self {
+            rect,
+            action,
+            active: false,
+            clip: RECT::default(),
+        }
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        rect_contains(self.rect, x, y)
+            && (self.clip.right <= self.clip.left || rect_contains(self.clip, x, y))
+    }
 }
 
 struct AppState {
@@ -562,6 +798,8 @@ struct AppState {
     font_cjk_only: bool,
     font_search: String,
     font_scroll: usize,
+    /// Keyboard cursor in the filtered font list.
+    font_cursor: usize,
     font_picker_rect: RECT,
     scrollbar_track_rect: RECT,
     font_visible_rows: usize,
@@ -583,6 +821,37 @@ struct AppState {
     update_modal_open: bool,
     update_modal_rect: RECT,
     update_shared: Arc<Mutex<UpdateShared>>,
+    page: Page,
+    /// Scroll offset of each page in device px.
+    scroll: [i32; 4],
+    /// Height of the current page's content (device px, last frame).
+    content_h: i32,
+    /// Scrollable area between header and footer (last frame).
+    viewport: RECT,
+    scale: f32,
+    /// Window DPI (scroll offsets are rescaled when it changes).
+    dpi: u32,
+    main_track: RECT,
+    main_thumb: RECT,
+    /// Grab offset inside the thumb while the page scrollbar is dragged.
+    main_drag: Option<i32>,
+    scroll_hover: bool,
+    focus: Option<nav::FocusKey>,
+    /// Show the focus ring (after keyboard use; hidden again by mouse clicks).
+    focus_visible: bool,
+    high_contrast: bool,
+    confirm: Option<ConfirmKind>,
+    confirm_rect: RECT,
+    service: service::ServiceView,
+    dict: dict::DictView,
+    ipc_tx: Sender<service::Outcome>,
+    ipc_rx: Receiver<service::Outcome>,
+    /// Snapshot rendering: never talk to the server.
+    offline: bool,
+    font_btn_rect: RECT,
+    accent_btn_rect: RECT,
+    /// A (hidden) system caret exists for the search box.
+    sys_caret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,9 +863,9 @@ enum PickerDrag {
 impl AppState {
     fn new(config: ImeConfig, server_connected: bool) -> Self {
         let status_note = if server_connected {
-            "已连接引擎 · 修改实时生效".to_owned()
+            "改动会立即生效".to_owned()
         } else {
-            "引擎未运行 · 修改已保存到本地配置".to_owned()
+            "改动会自动保存".to_owned()
         };
         let cached_update = UpdateState::load_from(&default_update_state_path());
         let cached_rel = cached_update.available_update().cloned();
@@ -612,6 +881,7 @@ impl AppState {
             pending_close_window: false,
             status_override: None,
         }));
+        let (ipc_tx, ipc_rx) = channel();
         Self {
             hwnd: HWND::default(),
             config,
@@ -627,6 +897,7 @@ impl AppState {
             font_cjk_only: true,
             font_search: String::new(),
             font_scroll: 0,
+            font_cursor: 0,
             font_picker_rect: RECT::default(),
             scrollbar_track_rect: RECT::default(),
             font_visible_rows: 10,
@@ -646,6 +917,29 @@ impl AppState {
             update_modal_open: false,
             update_modal_rect: RECT::default(),
             update_shared,
+            page: Page::Appearance,
+            scroll: [0; 4],
+            content_h: 0,
+            viewport: RECT::default(),
+            scale: 1.0,
+            dpi: 96,
+            main_track: RECT::default(),
+            main_thumb: RECT::default(),
+            main_drag: None,
+            scroll_hover: false,
+            focus: None,
+            focus_visible: false,
+            high_contrast: false,
+            confirm: None,
+            confirm_rect: RECT::default(),
+            service: service::ServiceView::default(),
+            dict: dict::DictView::default(),
+            ipc_tx,
+            ipc_rx,
+            offline: false,
+            font_btn_rect: RECT::default(),
+            accent_btn_rect: RECT::default(),
+            sys_caret: false,
         }
     }
 
@@ -664,9 +958,9 @@ impl AppState {
                 return;
             }
             guard.phase = UpdatePhase::Checking;
-            guard.status_override = Some("正在检查 GitHub 最新版本…".to_owned());
+            guard.status_override = Some("正在检查更新…".to_owned());
         }
-        self.status_note = "正在检查 GitHub 最新版本…".to_owned();
+        self.status_note = "正在检查更新…".to_owned();
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -695,7 +989,7 @@ impl AppState {
                             guard.latest = None;
                             guard.phase = UpdatePhase::UpToDate;
                             guard.status_override =
-                                Some(format!("当前已是最新版本 v{CURRENT_VERSION}"));
+                                Some(format!("已经是最新版 v{CURRENT_VERSION}"));
                         }
                     }
                     Err(err) => {
@@ -754,7 +1048,7 @@ impl AppState {
                     {
                         let mut guard = shared_ver.lock().unwrap();
                         guard.phase = UpdatePhase::Verifying;
-                        guard.status_override = Some("正在校验安装包 SHA-256…".to_owned());
+                        guard.status_override = Some("正在校验安装包…".to_owned());
                     }
                     post_update_event(hwnd_raw);
                 },
@@ -814,7 +1108,7 @@ impl AppState {
                 || val.to_lowercase().contains(&q)
         };
         let mut out = Vec::new();
-        let auto_label = format!("自动优选 ({})", self.fonts.auto_detected);
+        let auto_label = format!("自动（{}）", self.fonts.auto_detected);
         if matches_q(&auto_label, "") {
             out.push((auto_label, String::new(), cur.is_empty()));
         }
@@ -860,6 +1154,7 @@ impl AppState {
                 }
             })
             .unwrap_or(0);
+        self.font_cursor = items.iter().position(|it| it.2).unwrap_or(0);
     }
 
     fn open_color_picker(&mut self) {
@@ -967,28 +1262,39 @@ impl AppState {
     fn persist_and_push(&mut self) {
         self.config = self.config.clone().normalized();
         let save_res = self.config.save_atomic(&self.config_path);
-        match NamedPipeClient::connect(DEFAULT_PIPE_NAME, 120).and_then(|mut c| {
-            c.request(&IpcRequest::SetConfig {
-                config: self.config.clone(),
-            })
-        }) {
-            Ok(IpcResponse::Config { .. }) => {
-                self.server_connected = true;
-                self.status_note = "已保存并实时同步到输入引擎".to_owned();
+        let push = if self.offline {
+            Err(service::Failure::NotRunning)
+        } else {
+            service::request(
+                &IpcRequest::SetConfig {
+                    config: self.config.clone(),
+                },
+                service::CONFIG_TIMEOUT,
+            )
+        };
+        self.status_note = match (&push, &save_res) {
+            (Ok(IpcResponse::Config { .. }), _) => "已保存，立即生效".to_owned(),
+            (_, Err(err)) => format!("保存失败：{err}"),
+            (Err(service::Failure::NotRunning), Ok(())) => "已保存，服务启动后生效".to_owned(),
+            (Err(service::Failure::Loading), Ok(())) => "已保存，服务加载完就会生效".to_owned(),
+            (Err(service::Failure::TimedOut), Ok(())) => "已保存，但服务没有响应".to_owned(),
+            (Err(service::Failure::Server(msg)), Ok(())) => {
+                format!("已保存，但没能同步到服务：{msg}")
             }
-            Ok(IpcResponse::Error { message }) => {
-                self.server_connected = false;
-                self.status_note = format!("保存失败：{message}");
-            }
-            Ok(_) | Err(_) => {
-                self.server_connected = false;
-                self.status_note = match save_res {
-                    Ok(()) => "引擎未运行 · 已写入本地配置，下次打字生效".to_owned(),
-                    Err(err) => format!("写入本地配置失败：{err}"),
-                };
-            }
+            (Err(service::Failure::Unsupported) | Ok(_), Ok(())) => "已保存".to_owned(),
+        };
+        let up = !matches!(push, Err(service::Failure::NotRunning));
+        if up != self.server_connected || up != self.service.is_up() {
+            // Let the next poll tick refresh the service status right away.
+            self.service.last_ping = None;
         }
-        sync_titlebar_theme(self.hwnd, self.config.theme, &mut self.last_dark_titlebar);
+        self.server_connected = up;
+        sync_titlebar_theme(
+            self.hwnd,
+            self.config.theme,
+            self.high_contrast,
+            &mut self.last_dark_titlebar,
+        );
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1017,11 +1323,12 @@ unsafe fn set_window_user_data(hwnd: HWND, value: isize) {
     windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, GWLP_USERDATA, value as i32);
 }
 
-fn sync_titlebar_theme(hwnd: HWND, theme: ThemeMode, last: &mut Option<bool>) {
+fn sync_titlebar_theme(hwnd: HWND, theme: ThemeMode, high_contrast: bool, last: &mut Option<bool>) {
     if hwnd.0.is_null() {
         return;
     }
-    let dark = !resolve_is_light(theme);
+    // Contrast themes paint the caption with system colors themselves.
+    let dark = !high_contrast && !resolve_is_light(theme);
     if *last == Some(dark) {
         return;
     }
@@ -1037,9 +1344,11 @@ fn sync_titlebar_theme(hwnd: HWND, theme: ThemeMode, last: &mut Option<bool>) {
     *last = Some(dark);
 }
 
-fn load_initial_config() -> (ImeConfig, bool) {
-    if let Ok(mut client) = NamedPipeClient::connect(DEFAULT_PIPE_NAME, 120) {
-        if let Ok(IpcResponse::Config { config, .. }) = client.request(&IpcRequest::GetConfig) {
+fn load_initial_config(offline: bool) -> (ImeConfig, bool) {
+    if !offline {
+        if let Ok(IpcResponse::Config { config, .. }) =
+            service::request(&IpcRequest::GetConfig, service::CONFIG_TIMEOUT)
+        {
             return (config.normalized(), true);
         }
     }
@@ -1111,6 +1420,7 @@ fn blend_over(dst: u32, r: f32, g: f32, b: f32, alpha: f32) -> u32 {
     0xFF00_0000 | (rr << 16) | (gg << 8) | bb
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect_px(
     pixels: &mut [u32],
     buf_w: i32,
@@ -1266,900 +1576,6 @@ struct PendingLabel {
     flags: DRAW_TEXT_FORMAT,
 }
 
-unsafe fn render_settings_surface(
-    mem_dc: HDC,
-    pixels: &mut [u32],
-    w: i32,
-    h: i32,
-    scale: f32,
-    state: &mut AppState,
-) {
-    let px = |v: i32| ((v as f32) * scale).round() as i32;
-    let pal = settings_palette(&state.config);
-    let ui_face = state.fonts.auto_detected.as_str();
-
-    pixels.fill(pal.window_bg.to_bgra());
-    state.hit_regions.clear();
-
-    let fonts = UiFonts::create(ui_face, &px);
-    let old_font = SelectObject(mem_dc, fonts.body.into());
-    SetBkMode(mem_dc, TRANSPARENT);
-    let mut labels: Vec<PendingLabel> = Vec::with_capacity(64);
-
-    let pad_x = px(20);
-    let card_x0 = pad_x;
-    let card_x1 = w - pad_x;
-    let r_card = 8.0 * scale;
-    let r_ctrl = 6.0 * scale;
-    let r_seg_inner = 4.5 * scale;
-
-    // Header title + subtitle (y = 14..50)
-    labels.push(PendingLabel {
-        text: "Pyn".to_owned(),
-        rc: RECT {
-            left: pad_x,
-            top: px(14),
-            right: card_x1,
-            bottom: px(35),
-        },
-        color: pal.text_primary,
-        font: fonts.title,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-    labels.push(PendingLabel {
-        text: "候选窗外观、字体与输入行为配置".to_owned(),
-        rc: RECT {
-            left: pad_x,
-            top: px(35),
-            right: card_x1,
-            bottom: px(51),
-        },
-        color: pal.text_muted,
-        font: fonts.small,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-
-    // ---------------------------------------------------------
-    // Card 1: 实时预览 (y = 58..170, fixed height 112)
-    // ---------------------------------------------------------
-    let mut y = px(58);
-    let preview_h = px(112);
-    draw_aa_rounded_rect(
-        pixels,
-        w,
-        h,
-        card_x0,
-        y,
-        card_x1,
-        y + preview_h,
-        r_card,
-        pal.stage_bg,
-        Some(pal.card_border),
-    );
-    let step = px(12);
-    let mut dy = y + px(8);
-    while dy < y + preview_h - px(6) {
-        let mut dx = card_x0 + px(10);
-        while dx < card_x1 - px(8) {
-            fill_rect_px(pixels, w, h, dx, dy, dx + 1, dy + 1, pal.stage_dot);
-            dx += step;
-        }
-        dy += step;
-    }
-    labels.push(PendingLabel {
-        text: "实时预览".to_owned(),
-        rc: RECT {
-            left: card_x0 + px(12),
-            top: y + px(7),
-            right: card_x0 + px(90),
-            bottom: y + px(23),
-        },
-        color: pal.text_muted,
-        font: fonts.small,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-
-    draw_candidate_preview_in_stage(
-        mem_dc,
-        pixels,
-        w,
-        h,
-        scale,
-        RECT {
-            left: card_x0,
-            top: y,
-            right: card_x1,
-            bottom: y + preview_h,
-        },
-        &state.config,
-        state.effective_font_name(),
-        &px,
-    );
-
-    // ---------------------------------------------------------
-    // Card 2: 外观与字体 (title 182..200, card 204..492)
-    // ---------------------------------------------------------
-    y = px(182);
-    labels.push(PendingLabel {
-        text: "外观与字体".to_owned(),
-        rc: RECT {
-            left: card_x0 + px(2),
-            top: y,
-            right: card_x1,
-            bottom: y + px(18),
-        },
-        color: pal.text_muted,
-        font: fonts.section,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-    y = px(204);
-
-    let row_h = px(36);
-    let titles = [
-        "界面主题",
-        "候选布局",
-        "首选高亮样式",
-        "主题色",
-        "候选窗字体",
-        "候选字号",
-        "首选词字重",
-        "每页候选数",
-    ];
-    let card2_h = row_h * (titles.len() as i32);
-    draw_aa_rounded_rect(
-        pixels,
-        w,
-        h,
-        card_x0,
-        y,
-        card_x1,
-        y + card2_h,
-        r_card,
-        pal.card_bg,
-        Some(pal.card_border),
-    );
-
-    let row_pad_x = px(14);
-    for (idx, &title) in titles.iter().enumerate() {
-        let ry = y + (idx as i32) * row_h;
-        if idx > 0 {
-            fill_rect_px(pixels, w, h, card_x0 + 1, ry, card_x1 - 1, ry + 1, pal.divider);
-        }
-        labels.push(PendingLabel {
-            text: title.to_owned(),
-            rc: RECT {
-                left: card_x0 + row_pad_x,
-                top: ry,
-                right: card_x0 + px(210),
-                bottom: ry + row_h,
-            },
-            color: pal.text_primary,
-            font: fonts.body,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-    }
-
-    // Row 0: 界面主题
-    draw_segmented_control(
-        pixels,
-        w,
-        h,
-        r_ctrl,
-        r_seg_inner,
-        &pal,
-        fonts.small,
-        RECT {
-            left: card_x1 - row_pad_x - px(186),
-            top: y + px(5),
-            right: card_x1 - row_pad_x,
-            bottom: y + row_h - px(5),
-        },
-        &[
-            ("自动", state.config.theme == ThemeMode::Auto, ControlAction::SetTheme(ThemeMode::Auto)),
-            ("深色", state.config.theme == ThemeMode::Dark, ControlAction::SetTheme(ThemeMode::Dark)),
-            ("浅色", state.config.theme == ThemeMode::Light, ControlAction::SetTheme(ThemeMode::Light)),
-        ],
-        state.hovered,
-        &mut state.hit_regions,
-        &mut labels,
-    );
-
-    // Row 1: 候选布局
-    {
-        let ry = y + row_h;
-        draw_segmented_control(
-            pixels,
-            w,
-            h,
-            r_ctrl,
-            r_seg_inner,
-            &pal,
-            fonts.small,
-            RECT {
-                left: card_x1 - row_pad_x - px(132),
-                top: ry + px(5),
-                right: card_x1 - row_pad_x,
-                bottom: ry + row_h - px(5),
-            },
-            &[
-                ("横排", state.config.layout == CandidateLayout::Horizontal, ControlAction::SetLayout(CandidateLayout::Horizontal)),
-                ("竖排", state.config.layout == CandidateLayout::Vertical, ControlAction::SetLayout(CandidateLayout::Vertical)),
-            ],
-            state.hovered,
-            &mut state.hit_regions,
-            &mut labels,
-        );
-    }
-
-    // Row 2: 首选高亮样式
-    {
-        let ry = y + 2 * row_h;
-        draw_segmented_control(
-            pixels,
-            w,
-            h,
-            r_ctrl,
-            r_seg_inner,
-            &pal,
-            fonts.small,
-            RECT {
-                left: card_x1 - row_pad_x - px(164),
-                top: ry + px(5),
-                right: card_x1 - row_pad_x,
-                bottom: ry + row_h - px(5),
-            },
-            &[
-                ("极简边框", state.config.highlight_style == HighlightStyle::Subtle, ControlAction::SetHighlight(HighlightStyle::Subtle)),
-                (
-                    if state.config.accent_rgb().is_some() { "实色填充" } else { "黑白反色" },
-                    state.config.highlight_style == HighlightStyle::Inverted,
-                    ControlAction::SetHighlight(HighlightStyle::Inverted),
-                ),
-            ],
-            state.hovered,
-            &mut state.hit_regions,
-            &mut labels,
-        );
-    }
-
-    // Row 3: 主题色（默认黑白 + 预设色板 + HSV 取色器）
-    let accent_btn_rc;
-    {
-        let ry = y + 3 * row_h;
-        let cy = (ry + row_h / 2) as f32;
-        let current = state.config.accent_rgb();
-        let preset_idx = current.and_then(|c| {
-            ACCENT_PRESETS
-                .iter()
-                .position(|&(_, hex)| parse_hex_color(hex) == Some(c))
-        });
-        let is_custom = current.is_some() && preset_idx.is_none();
-
-        let custom_rc = RECT {
-            left: card_x1 - row_pad_x - px(66),
-            top: ry + px(6),
-            right: card_x1 - row_pad_x,
-            bottom: ry + row_h - px(6),
-        };
-        accent_btn_rc = custom_rc;
-        let hov_custom = state.hovered == Some(ControlAction::PickCustomAccent);
-        draw_aa_rounded_rect(
-            pixels,
-            w,
-            h,
-            custom_rc.left,
-            custom_rc.top,
-            custom_rc.right,
-            custom_rc.bottom,
-            r_ctrl,
-            if hov_custom { pal.btn_hover_bg } else { pal.btn_bg },
-            Some(if is_custom || state.color_picker_open { pal.text_primary } else { pal.btn_border }),
-        );
-        let mut custom_label_rc = custom_rc;
-        if let (true, Some(c)) = (is_custom, current) {
-            draw_aa_circle(
-                pixels,
-                w,
-                h,
-                (custom_rc.left + px(13)) as f32,
-                cy,
-                4.5 * scale,
-                Rgb::from(c),
-            );
-            custom_label_rc.left += px(20);
-            custom_label_rc.right -= px(4);
-        }
-        labels.push(PendingLabel {
-            text: "自定义".to_owned(),
-            rc: custom_label_rc,
-            color: pal.btn_fg,
-            font: fonts.small,
-            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-        state.hit_regions.push(HitRegion {
-            rect: custom_rc,
-            action: ControlAction::PickCustomAccent,
-        });
-
-        let slot = px(24);
-        let swatch_r = 7.5 * scale;
-        let count = ACCENT_PRESETS.len() + 1;
-        let start_x = custom_rc.left - px(8) - slot * (count as i32);
-        for i in 0..count {
-            let cx_i = start_x + slot * (i as i32) + slot / 2;
-            let cx = cx_i as f32;
-            let (color, selected) = if i == 0 {
-                (pal.text_primary, current.is_none())
-            } else {
-                let c = parse_hex_color(ACCENT_PRESETS[i - 1].1).unwrap_or((0, 0, 0));
-                (Rgb::from(c), preset_idx == Some(i - 1))
-            };
-            let action = ControlAction::SetAccent(i);
-            let hovered = state.hovered == Some(action);
-            if selected || hovered {
-                let ring = if selected { pal.text_primary } else { pal.text_muted };
-                draw_aa_circle(pixels, w, h, cx, cy, swatch_r + 3.5 * scale, ring);
-                draw_aa_circle(pixels, w, h, cx, cy, swatch_r + 2.0 * scale, pal.card_bg);
-            }
-            draw_aa_circle(pixels, w, h, cx, cy, swatch_r, color);
-            state.hit_regions.push(HitRegion {
-                rect: RECT {
-                    left: cx_i - slot / 2,
-                    top: ry + px(4),
-                    right: cx_i + slot / 2,
-                    bottom: ry + row_h - px(4),
-                },
-                action,
-            });
-        }
-
-        let note = match (current, preset_idx) {
-            (None, _) => "默认黑白".to_owned(),
-            (Some(_), Some(idx)) => format!("{} · {}", ACCENT_PRESETS[idx].0, ACCENT_PRESETS[idx].1),
-            (Some(_), None) => state.config.accent_color.clone(),
-        };
-        labels.push(PendingLabel {
-            text: note,
-            rc: RECT {
-                left: card_x0 + px(66),
-                top: ry,
-                right: start_x - px(4),
-                bottom: ry + row_h,
-            },
-            color: pal.text_muted,
-            font: fonts.small,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        });
-    }
-
-    // Row 4: 候选窗字体
-    let font_btn_rc;
-    {
-        let ry = y + 4 * row_h;
-        let btn_rc = RECT {
-            left: card_x1 - row_pad_x - px(236),
-            top: ry + px(5),
-            right: card_x1 - row_pad_x,
-            bottom: ry + row_h - px(5),
-        };
-        font_btn_rc = btn_rc;
-        let hov = state.hovered == Some(ControlAction::PickFont);
-        draw_aa_rounded_rect(
-            pixels,
-            w,
-            h,
-            btn_rc.left,
-            btn_rc.top,
-            btn_rc.right,
-            btn_rc.bottom,
-            r_ctrl,
-            if hov { pal.btn_hover_bg } else { pal.btn_bg },
-            Some(pal.btn_border),
-        );
-        state.hit_regions.push(HitRegion {
-            rect: btn_rc,
-            action: ControlAction::PickFont,
-        });
-        let font_label = if state.config.font_family.is_empty() {
-            format!("自动优选 ({})", state.fonts.auto_detected)
-        } else {
-            state.config.font_family.clone()
-        };
-        labels.push(PendingLabel {
-            text: font_label,
-            rc: RECT {
-                left: btn_rc.left + px(10),
-                top: btn_rc.top,
-                right: btn_rc.right - px(22),
-                bottom: btn_rc.bottom,
-            },
-            color: pal.btn_fg,
-            font: fonts.small,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        });
-        labels.push(PendingLabel {
-            text: "▾".to_owned(),
-            rc: RECT {
-                left: btn_rc.right - px(20),
-                top: btn_rc.top,
-                right: btn_rc.right - px(8),
-                bottom: btn_rc.bottom,
-            },
-            color: pal.text_muted,
-            font: fonts.small,
-            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-    }
-
-    // Row 5: 候选字号
-    {
-        let ry = y + 5 * row_h;
-        draw_stepper(
-            pixels,
-            w,
-            h,
-            r_ctrl,
-            &pal,
-            fonts.body_med,
-            RECT {
-                left: card_x1 - row_pad_x - px(128),
-                top: ry + px(5),
-                right: card_x1 - row_pad_x,
-                bottom: ry + row_h - px(5),
-            },
-            &format!("{} px", state.config.font_size),
-            ControlAction::FontSizeDec,
-            ControlAction::FontSizeInc,
-            state.hovered,
-            &mut state.hit_regions,
-            &mut labels,
-        );
-    }
-
-    // Row 6: 首选词字重
-    {
-        let ry = y + 6 * row_h;
-        draw_segmented_control(
-            pixels,
-            w,
-            h,
-            r_ctrl,
-            r_seg_inner,
-            &pal,
-            fonts.small,
-            RECT {
-                left: card_x1 - row_pad_x - px(228),
-                top: ry + px(5),
-                right: card_x1 - row_pad_x,
-                bottom: ry + row_h - px(5),
-            },
-            &[
-                ("常规 400", state.config.selected_weight == 400, ControlAction::SetSelectedWeight(400)),
-                ("中等 500", state.config.selected_weight == 500, ControlAction::SetSelectedWeight(500)),
-                ("半粗 600", state.config.selected_weight == 600, ControlAction::SetSelectedWeight(600)),
-            ],
-            state.hovered,
-            &mut state.hit_regions,
-            &mut labels,
-        );
-    }
-
-    // Row 7: 每页候选数
-    {
-        let ry = y + 7 * row_h;
-        draw_stepper(
-            pixels,
-            w,
-            h,
-            r_ctrl,
-            &pal,
-            fonts.body_med,
-            RECT {
-                left: card_x1 - row_pad_x - px(128),
-                top: ry + px(5),
-                right: card_x1 - row_pad_x,
-                bottom: ry + row_h - px(5),
-            },
-            &format!("{} 项", state.config.page_size),
-            ControlAction::PageSizeDec,
-            ControlAction::PageSizeInc,
-            state.hovered,
-            &mut state.hit_regions,
-            &mut labels,
-        );
-    }
-
-    // ---------------------------------------------------------
-    // Card 3: 输入与行为 (title 504..522, card 526..880)
-    // ---------------------------------------------------------
-    y = px(504);
-    labels.push(PendingLabel {
-        text: "输入与行为".to_owned(),
-        rc: RECT {
-            left: card_x0 + px(2),
-            top: y,
-            right: card_x1,
-            bottom: y + px(18),
-        },
-        color: pal.text_muted,
-        font: fonts.section,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-    y = px(526);
-
-    let toggle_rows = [
-        ("默认中文标点（Ctrl+. 切换 / Ctrl+Shift+. 强制）", state.config.default_chinese_punct, ControlAction::ToggleDefaultPunct),
-        ("智能英文符号（数字/英文/空格后半角）", state.config.smart_english_punct, ControlAction::ToggleSmartEnglishPunct),
-        ("_ 直接输出英文下划线", state.config.underscore_halfwidth, ControlAction::ToggleUnderscoreHalfwidth),
-        ("单击 Shift 切换中英文", state.config.shift_toggle, ControlAction::ToggleShift),
-        ("首字母大写进入英文组合", state.config.initial_upper_english, ControlAction::ToggleInitialUpper),
-        ("显示拼音输入光标", state.config.show_preedit_caret, ControlAction::ToggleCaret),
-        ("切换模式时显示状态浮标", state.config.show_mode_toast, ControlAction::ToggleToast),
-        ("启用本地词频自学习", state.config.learning_enabled, ControlAction::ToggleLearning),
-        ("CS / AI 术语优先", state.config.cs_ai_boost, ControlAction::ToggleCsAiBoost),
-        ("自动检查 GitHub 更新", state.config.auto_check_updates, ControlAction::ToggleAutoCheckUpdates),
-    ];
-    let t_row_h = px(29);
-    let dict_row_h = px(32);
-    let update_row_h = px(32);
-    let card3_h = t_row_h * (toggle_rows.len() as i32) + dict_row_h + update_row_h;
-    draw_aa_rounded_rect(
-        pixels,
-        w,
-        h,
-        card_x0,
-        y,
-        card_x1,
-        y + card3_h,
-        r_card,
-        pal.card_bg,
-        Some(pal.card_border),
-    );
-
-    let sw_w = px(36);
-    let sw_h = px(20);
-    for (idx, &(title, on, action)) in toggle_rows.iter().enumerate() {
-        let ry = y + (idx as i32) * t_row_h;
-        if idx > 0 {
-            fill_rect_px(pixels, w, h, card_x0 + 1, ry, card_x1 - 1, ry + 1, pal.divider);
-        }
-        labels.push(PendingLabel {
-            text: title.to_owned(),
-            rc: RECT {
-                left: card_x0 + row_pad_x,
-                top: ry,
-                right: card_x1 - row_pad_x - sw_w - px(12),
-                bottom: ry + t_row_h,
-            },
-            color: pal.text_primary,
-            font: fonts.body,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        });
-
-        let sx1 = card_x1 - row_pad_x;
-        let sx0 = sx1 - sw_w;
-        let sy0 = ry + (t_row_h - sw_h) / 2;
-        let sy1 = sy0 + sw_h;
-        let switch_r = (sw_h as f32) * 0.5;
-        draw_aa_rounded_rect(
-            pixels,
-            w,
-            h,
-            sx0,
-            sy0,
-            sx1,
-            sy1,
-            switch_r,
-            if on { pal.toggle_on_bg } else { pal.toggle_off_bg },
-            if on { None } else { Some(pal.toggle_off_border) },
-        );
-        let knob_r = (sw_h as f32) * 0.36;
-        let knob_cx = if on {
-            sx1 as f32 - (sw_h as f32) * 0.5
-        } else {
-            sx0 as f32 + (sw_h as f32) * 0.5
-        };
-        let knob_cy = (sy0 + sy1) as f32 * 0.5;
-        draw_aa_circle(
-            pixels,
-            w,
-            h,
-            knob_cx,
-            knob_cy,
-            knob_r,
-            if on { pal.toggle_on_knob } else { pal.toggle_off_knob },
-        );
-        state.hit_regions.push(HitRegion {
-            rect: RECT {
-                left: card_x0 + px(12),
-                top: ry,
-                right: card_x1 - px(8),
-                bottom: ry + t_row_h,
-            },
-            action,
-        });
-    }
-
-    // Row 7 in Card 3: 打开本地词库位置
-    {
-        let ry = y + (toggle_rows.len() as i32) * t_row_h;
-        fill_rect_px(pixels, w, h, card_x0 + 1, ry, card_x1 - 1, ry + 1, pal.divider);
-        let open_w = px(80);
-        let open_h = px(24);
-        let open_rc = RECT {
-            left: card_x1 - row_pad_x - open_w,
-            top: ry + (dict_row_h - open_h) / 2,
-            right: card_x1 - row_pad_x,
-            bottom: ry + (dict_row_h + open_h) / 2,
-        };
-        labels.push(PendingLabel {
-            text: "本地词库位置".to_owned(),
-            rc: RECT {
-                left: card_x0 + row_pad_x,
-                top: ry,
-                right: open_rc.left - px(12),
-                bottom: ry + dict_row_h,
-            },
-            color: pal.text_primary,
-            font: fonts.body,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        });
-        let hov_open = state.hovered == Some(ControlAction::OpenUserDictLocation);
-        draw_aa_rounded_rect(
-            pixels,
-            w,
-            h,
-            open_rc.left,
-            open_rc.top,
-            open_rc.right,
-            open_rc.bottom,
-            r_ctrl,
-            if hov_open { pal.btn_hover_bg } else { pal.btn_bg },
-            Some(pal.btn_border),
-        );
-        labels.push(PendingLabel {
-            text: "打开位置".to_owned(),
-            rc: open_rc,
-            color: pal.btn_fg,
-            font: fonts.small,
-            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-        state.hit_regions.push(HitRegion {
-            rect: open_rc,
-            action: ControlAction::OpenUserDictLocation,
-        });
-    }
-
-    // Row 12 in Card 3: 软件更新
-    {
-        let ry = y + (toggle_rows.len() as i32) * t_row_h + dict_row_h;
-        fill_rect_px(pixels, w, h, card_x0 + 1, ry, card_x1 - 1, ry + 1, pal.divider);
-        let (upd_phase, upd_rel) = state.update_snapshot();
-        let upd_btn_w = px(80);
-        let upd_btn_h = px(24);
-        let upd_btn_rc = RECT {
-            left: card_x1 - row_pad_x - upd_btn_w,
-            top: ry + (update_row_h - upd_btn_h) / 2,
-            right: card_x1 - row_pad_x,
-            bottom: ry + (update_row_h + upd_btn_h) / 2,
-        };
-        let (upd_label, upd_color) = match (&upd_phase, &upd_rel) {
-            (UpdatePhase::Available, Some(rel)) => (
-                format!("发现新版本 v{}（当前 v{}）", rel.version, CURRENT_VERSION),
-                pal.status_ok,
-            ),
-            (UpdatePhase::Downloading { .. } | UpdatePhase::Verifying | UpdatePhase::Launching, _) => (
-                "正在准备更新…".to_owned(),
-                pal.text_primary,
-            ),
-            (UpdatePhase::Checking, _) => (
-                format!("正在检查 GitHub 更新…（v{}）", CURRENT_VERSION),
-                pal.text_secondary,
-            ),
-            (UpdatePhase::UpToDate, _) => (
-                format!("已是最新版本（v{}）", CURRENT_VERSION),
-                pal.text_secondary,
-            ),
-            (UpdatePhase::Error(_), _) => (
-                format!("检查更新失败（当前 v{}）", CURRENT_VERSION),
-                pal.status_warn,
-            ),
-            _ => (
-                format!("软件更新（当前 v{}）", CURRENT_VERSION),
-                pal.text_primary,
-            ),
-        };
-        labels.push(PendingLabel {
-            text: upd_label,
-            rc: RECT {
-                left: card_x0 + row_pad_x,
-                top: ry,
-                right: upd_btn_rc.left - px(12),
-                bottom: ry + update_row_h,
-            },
-            color: upd_color,
-            font: fonts.body,
-            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        });
-
-        let has_update = upd_rel.is_some();
-        let (btn_text, btn_action) = if has_update {
-            ("立即更新", ControlAction::OpenUpdateModal)
-        } else if matches!(upd_phase, UpdatePhase::Checking) {
-            ("检查中…", ControlAction::CheckUpdatesNow)
-        } else {
-            ("检查更新", ControlAction::CheckUpdatesNow)
-        };
-        let hov_upd = state.hovered == Some(btn_action);
-        let (bg, border, fg) = if has_update {
-            (
-                if hov_upd { pal.primary_hover_bg } else { pal.primary_bg },
-                None,
-                pal.primary_fg,
-            )
-        } else {
-            (
-                if hov_upd { pal.btn_hover_bg } else { pal.btn_bg },
-                Some(pal.btn_border),
-                pal.btn_fg,
-            )
-        };
-        draw_aa_rounded_rect(
-            pixels,
-            w,
-            h,
-            upd_btn_rc.left,
-            upd_btn_rc.top,
-            upd_btn_rc.right,
-            upd_btn_rc.bottom,
-            r_ctrl,
-            bg,
-            border,
-        );
-        labels.push(PendingLabel {
-            text: btn_text.to_owned(),
-            rc: upd_btn_rc,
-            color: fg,
-            font: fonts.small,
-            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-        state.hit_regions.push(HitRegion {
-            rect: upd_btn_rc,
-            action: btn_action,
-        });
-    }
-
-    // ---------------------------------------------------------
-    // Footer Status + Buttons (y = 842..874)
-    // ---------------------------------------------------------
-    let footer_y = y + card3_h + px(14);
-    let btn_h = px(32);
-    let dot_cy = (footer_y + btn_h / 2) as f32;
-    draw_aa_circle(
-        pixels,
-        w,
-        h,
-        (card_x0 + px(6)) as f32,
-        dot_cy,
-        3.5 * scale,
-        if state.server_connected { pal.status_ok } else { pal.status_warn },
-    );
-
-    let done_w = px(72);
-    let reset_w = px(84);
-    let btn_gap = px(8);
-    let done_rc = RECT {
-        left: card_x1 - done_w,
-        top: footer_y,
-        right: card_x1,
-        bottom: footer_y + btn_h,
-    };
-    let reset_rc = RECT {
-        left: done_rc.left - btn_gap - reset_w,
-        top: footer_y,
-        right: done_rc.left - btn_gap,
-        bottom: footer_y + btn_h,
-    };
-
-    labels.push(PendingLabel {
-        text: state.status_note.clone(),
-        rc: RECT {
-            left: card_x0 + px(16),
-            top: footer_y,
-            right: reset_rc.left - px(10),
-            bottom: footer_y + btn_h,
-        },
-        color: pal.text_secondary,
-        font: fonts.small,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    });
-
-    let hov_reset = state.hovered == Some(ControlAction::ResetDefaults);
-    draw_aa_rounded_rect(
-        pixels,
-        w,
-        h,
-        reset_rc.left,
-        reset_rc.top,
-        reset_rc.right,
-        reset_rc.bottom,
-        r_ctrl,
-        if hov_reset { pal.btn_hover_bg } else { pal.btn_bg },
-        Some(pal.btn_border),
-    );
-    state.hit_regions.push(HitRegion {
-        rect: reset_rc,
-        action: ControlAction::ResetDefaults,
-    });
-    labels.push(PendingLabel {
-        text: "恢复默认".to_owned(),
-        rc: reset_rc,
-        color: pal.btn_fg,
-        font: fonts.small,
-        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-
-    let hov_done = state.hovered == Some(ControlAction::CloseWindow);
-    draw_aa_rounded_rect(
-        pixels,
-        w,
-        h,
-        done_rc.left,
-        done_rc.top,
-        done_rc.right,
-        done_rc.bottom,
-        r_ctrl,
-        if hov_done { pal.primary_hover_bg } else { pal.primary_bg },
-        None,
-    );
-    state.hit_regions.push(HitRegion {
-        rect: done_rc,
-        action: ControlAction::CloseWindow,
-    });
-    labels.push(PendingLabel {
-        text: "完成".to_owned(),
-        rc: done_rc,
-        color: pal.primary_fg,
-        font: fonts.small,
-        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-
-    let _ = GdiFlush();
-
-    for lbl in labels {
-        SelectObject(mem_dc, lbl.font.into());
-        draw_text(mem_dc, &lbl.text, lbl.rc, lbl.color, lbl.flags);
-    }
-
-    if state.font_picker_open {
-        let _ = GdiFlush();
-        draw_font_picker_popover(
-            mem_dc,
-            pixels,
-            w,
-            h,
-            scale,
-            &pal,
-            &fonts,
-            font_btn_rc,
-            state,
-            &px,
-        );
-    }
-
-    if state.color_picker_open {
-        let _ = GdiFlush();
-        draw_color_picker_popover(mem_dc, pixels, w, h, scale, &pal, &fonts, accent_btn_rc, state, &px);
-    }
-
-    if state.update_modal_open {
-        let _ = GdiFlush();
-        draw_update_modal(mem_dc, pixels, w, h, scale, &pal, &fonts, state, &px);
-    }
-
-    SelectObject(mem_dc, old_font);
-    fonts.destroy();
-}
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
     let h6 = h.rem_euclid(360.0) / 60.0;
@@ -2285,7 +1701,7 @@ fn format_release_notes_preview(body: &str) -> String {
         }
     }
     if lines.is_empty() {
-        "包含最新词库、候选排序优化与稳定性改进。".to_owned()
+        "更新内容可以在「详情」里查看。".to_owned()
     } else {
         lines.join("\n")
     }
@@ -2461,7 +1877,7 @@ unsafe fn draw_update_modal(
             );
         }
         UpdatePhase::Verifying => {
-            status_msg = "正在校验安装包 SHA-256…".to_owned();
+            status_msg = "正在校验安装包…".to_owned();
             status_col = pal.text_primary;
             draw_aa_rounded_rect(
                 pixels,
@@ -2477,7 +1893,7 @@ unsafe fn draw_update_modal(
             );
         }
         UpdatePhase::Launching => {
-            status_msg = "正在启动安装程序并替换输入法组件…".to_owned();
+            status_msg = "正在启动安装程序…".to_owned();
             status_col = pal.status_ok;
             draw_aa_rounded_rect(
                 pixels,
@@ -2497,7 +1913,7 @@ unsafe fn draw_update_modal(
             status_col = pal.status_warn;
         }
         _ => {
-            status_msg = "点击“立即更新”将自动下载安装包并运行安装程序。".to_owned();
+            status_msg = "点「立即更新」会自动下载并安装。".to_owned();
         }
     }
 
@@ -2564,7 +1980,7 @@ unsafe fn draw_update_modal(
             border,
         );
         if enabled {
-            state.hit_regions.push(HitRegion { rect: rc, action });
+            state.hit_regions.push(HitRegion::new(rc, action));
         }
     };
 
@@ -2625,7 +2041,7 @@ unsafe fn draw_update_modal(
     if !busy {
         draw_text(
             mem_dc,
-            "忽略此版本",
+            "跳过此版本",
             dismiss_rc,
             pal.text_secondary,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -2640,7 +2056,7 @@ unsafe fn draw_update_modal(
     }
     draw_text(
         mem_dc,
-        "发布页",
+        "详情",
         release_rc,
         pal.btn_fg,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -2690,10 +2106,22 @@ unsafe fn draw_color_picker_popover(
     let hue_h = px(12);
     let foot_h = px(30);
     let gap = px(14);
-    let pop_right = anchor.right;
-    let pop_left = (pop_right - px(268)).max(px(16));
-    let pop_top = anchor.bottom + px(6);
-    let pop_bottom = pop_top + pad + sv_h + gap + hue_h + gap + foot_h + pad;
+    let pop_h = pad + sv_h + gap + hue_h + gap + foot_h + pad;
+    let pop_right = anchor.right.min(w - px(8));
+    let pop_left = (pop_right - px(268)).max(px(8));
+    // Below the button, or above it when the window is too short there.
+    let (area_top, area_bottom) = if state.viewport.bottom > state.viewport.top {
+        (state.viewport.top, state.viewport.bottom)
+    } else {
+        (0, h)
+    };
+    let fits_below = anchor.bottom + px(6) + pop_h <= area_bottom - px(6);
+    let pop_top = if fits_below || anchor.top - px(6) - pop_h < area_top + px(6) {
+        (anchor.bottom + px(6)).min(h - px(8) - pop_h).max(px(8))
+    } else {
+        anchor.top - px(6) - pop_h
+    };
+    let pop_bottom = pop_top + pop_h;
     state.picker_rect = RECT {
         left: pop_left,
         top: pop_top,
@@ -2762,24 +2190,24 @@ unsafe fn draw_color_picker_popover(
         scale,
         Rgb::from(hsv_to_rgb(hue, 1.0, 1.0)),
     );
-    state.hit_regions.push(HitRegion {
-        rect: RECT {
+    state.hit_regions.push(HitRegion::new(
+        RECT {
             left: sv.left - px(4),
             top: sv.top - px(4),
             right: sv.right + px(4),
             bottom: sv.bottom + px(4),
         },
-        action: ControlAction::ColorPickerSatVal,
-    });
-    state.hit_regions.push(HitRegion {
-        rect: RECT {
+        ControlAction::ColorPickerSatVal,
+    ));
+    state.hit_regions.push(HitRegion::new(
+        RECT {
             left: hue_rc.left - px(6),
             top: hue_rc.top - px(7),
             right: hue_rc.right + px(6),
             bottom: hue_rc.bottom + px(7),
         },
-        action: ControlAction::ColorPickerHue,
-    });
+        ControlAction::ColorPickerHue,
+    ));
 
     // Footer: swatch · hex field · 取消 / 完成
     let fy = hue_rc.bottom + gap;
@@ -2857,14 +2285,8 @@ unsafe fn draw_color_picker_popover(
         if hov_done { pal.primary_hover_bg } else { pal.primary_bg },
         None,
     );
-    state.hit_regions.push(HitRegion {
-        rect: cancel_rc,
-        action: ControlAction::ColorPickerCancel,
-    });
-    state.hit_regions.push(HitRegion {
-        rect: done_rc,
-        action: ControlAction::ColorPickerDone,
-    });
+    state.hit_regions.push(HitRegion::new(cancel_rc, ControlAction::ColorPickerCancel));
+    state.hit_regions.push(HitRegion::new(done_rc, ControlAction::ColorPickerDone));
 
     let _ = GdiFlush();
     let hex_text = if state.picker_hex_typing {
@@ -2984,13 +2406,16 @@ fn draw_segmented_control(
             );
         }
         hits.push(HitRegion {
-            rect: RECT {
-                left: sx0,
-                top: rect.top,
-                right: sx1,
-                bottom: rect.bottom,
-            },
-            action,
+            active,
+            ..HitRegion::new(
+                RECT {
+                    left: sx0,
+                    top: rect.top,
+                    right: sx1,
+                    bottom: rect.bottom,
+                },
+                action,
+            )
         });
         labels.push(PendingLabel {
             text: label.to_owned(),
@@ -3007,73 +2432,6 @@ fn draw_segmented_control(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_stepper(
-    pixels: &mut [u32],
-    buf_w: i32,
-    buf_h: i32,
-    radius: f32,
-    pal: &SettingsPalette,
-    font: HFONT,
-    rect: RECT,
-    value_label: &str,
-    dec_action: ControlAction,
-    inc_action: ControlAction,
-    hovered: Option<ControlAction>,
-    hits: &mut Vec<HitRegion>,
-    labels: &mut Vec<PendingLabel>,
-) {
-    let btn_w = (rect.bottom - rect.top).max(24);
-    let left_rc = RECT {
-        left: rect.left,
-        top: rect.top,
-        right: rect.left + btn_w,
-        bottom: rect.bottom,
-    };
-    let right_rc = RECT {
-        left: rect.right - btn_w,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    };
-    let mid_rc = RECT {
-        left: left_rc.right,
-        top: rect.top,
-        right: right_rc.left,
-        bottom: rect.bottom,
-    };
-
-    for (rc, action, sym) in [(left_rc, dec_action, "−"), (right_rc, inc_action, "+")] {
-        let hov = hovered == Some(action);
-        draw_aa_rounded_rect(
-            pixels,
-            buf_w,
-            buf_h,
-            rc.left,
-            rc.top,
-            rc.right,
-            rc.bottom,
-            radius,
-            if hov { pal.btn_hover_bg } else { pal.btn_bg },
-            Some(pal.btn_border),
-        );
-        hits.push(HitRegion { rect: rc, action });
-        labels.push(PendingLabel {
-            text: sym.to_owned(),
-            rc,
-            color: pal.btn_fg,
-            font,
-            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        });
-    }
-    labels.push(PendingLabel {
-        text: value_label.to_owned(),
-        rc: mid_rc,
-        color: pal.text_primary,
-        font,
-        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
-}
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_candidate_preview_in_stage(
@@ -3144,7 +2502,8 @@ unsafe fn draw_candidate_preview_in_stage(
     let badge_h = px((base_sz + 3).clamp(16, 22));
     let badge_gap = px(7);
 
-    SelectObject(mem_dc, f_pre.into());
+    // Restored before the fonts are deleted (a font still selected into the DC would leak).
+    let prev_font = SelectObject(mem_dc, f_pre.into());
     let preedit_str = "xiexie";
     let preedit_w = text_width(mem_dc, preedit_str);
 
@@ -3417,6 +2776,7 @@ unsafe fn draw_candidate_preview_in_stage(
         );
     }
 
+    SelectObject(mem_dc, prev_font);
     let _ = DeleteObject(f_pre.into());
     let _ = DeleteObject(f_cand.into());
     let _ = DeleteObject(f_cand_sel.into());
@@ -3429,6 +2789,7 @@ fn rect_contains(r: RECT, x: i32, y: i32) -> bool {
     r.right > r.left && r.bottom > r.top && x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_aa_shadow(
     pixels: &mut [u32],
     buf_w: i32,
@@ -3497,10 +2858,25 @@ unsafe fn draw_font_picker_popover(
         state.hit_regions.push(hit);
     }
 
-    let pop_right = font_btn_rc.right;
-    let pop_left = (pop_right - px(292)).max(px(16));
-    let pop_top = font_btn_rc.bottom + px(4);
-    let pop_bottom = px(682).min(h - px(14));
+    let pop_right = font_btn_rc.right.min(w - px(8));
+    let pop_left = (pop_right - px(292)).max(px(8));
+    // Below the button when a useful list fits there, otherwise above it.
+    // Stay between the header and the footer so 完成 remains visible.
+    let (area_top, area_bottom) = if state.viewport.bottom > state.viewport.top {
+        (state.viewport.top, state.viewport.bottom)
+    } else {
+        (0, h)
+    };
+    let want_h = px(330);
+    let below = area_bottom - px(6) - (font_btn_rc.bottom + px(4));
+    let above = font_btn_rc.top - px(4) - (area_top + px(6));
+    let (pop_top, pop_bottom) = if below >= want_h || below >= above {
+        let top = font_btn_rc.bottom + px(4);
+        (top, top + want_h.min(below.max(px(120))))
+    } else {
+        let bottom = font_btn_rc.top - px(4);
+        (bottom - want_h.min(above), bottom)
+    };
     let pop_rc = RECT {
         left: pop_left,
         top: pop_top,
@@ -3561,10 +2937,7 @@ unsafe fn draw_font_picker_popover(
             bottom: search_rc.bottom,
         };
         let hov_clr = state.hovered == Some(ControlAction::ClearFontSearch);
-        state.hit_regions.push(HitRegion {
-            rect: clear_rc,
-            action: ControlAction::ClearFontSearch,
-        });
+        state.hit_regions.push(HitRegion::new(clear_rc, ControlAction::ClearFontSearch));
         pop_labels.push(PendingLabel {
             text: "×".to_owned(),
             rc: clear_rc,
@@ -3577,7 +2950,7 @@ unsafe fn draw_font_picker_popover(
 
     if state.font_search.is_empty() {
         pop_labels.push(PendingLabel {
-            text: "输入筛选字体...".to_owned(),
+            text: "搜索字体".to_owned(),
             rc: RECT {
                 left: search_rc.left + px(8),
                 top: search_rc.top,
@@ -3709,7 +3082,7 @@ unsafe fn draw_font_picker_popover(
 
     if items.is_empty() {
         pop_labels.push(PendingLabel {
-            text: "未找到匹配字体".to_owned(),
+            text: "没有找到这个字体".to_owned(),
             rc: RECT {
                 left: pop_left + px(12),
                 top: list_top,
@@ -3737,7 +3110,7 @@ unsafe fn draw_font_picker_popover(
                 bottom: ry1,
             };
             let act = ControlAction::SelectFontItem(idx);
-            let hov = state.hovered == Some(act);
+            let hov = state.hovered == Some(act) || (state.focus_visible && idx == state.font_cursor);
             if hov {
                 draw_aa_rounded_rect(
                     pixels,
@@ -3765,10 +3138,7 @@ unsafe fn draw_font_picker_popover(
                     None,
                 );
             }
-            state.hit_regions.push(HitRegion {
-                rect: row_rc,
-                action: act,
-            });
+            state.hit_regions.push(HitRegion::new(row_rc, act));
             if *is_sel {
                 pop_labels.push(PendingLabel {
                     text: "✓".to_owned(),
@@ -3824,806 +3194,130 @@ fn scroll_to_track_y(state: &mut AppState, y: i32) {
     state.font_scroll = ((rel as usize * max_scroll) + usable as usize / 2) / usable as usize;
 }
 
-unsafe fn handle_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
-    if state.color_picker_open {
-        let act = state
-            .hit_regions
-            .iter()
-            .find(|r| rect_contains(r.rect, x, y))
-            .map(|r| r.action);
-        match act {
-            Some(ControlAction::ColorPickerSatVal) | Some(ControlAction::ColorPickerHue) => {
-                state.picker_drag = Some(if act == Some(ControlAction::ColorPickerHue) {
-                    PickerDrag::Hue
-                } else {
-                    PickerDrag::SatVal
-                });
-                let _ = SetCapture(hwnd);
-                state.picker_drag_to(x, y);
-            }
-            Some(ControlAction::ColorPickerCancel) => state.close_color_picker(false),
-            Some(ControlAction::ColorPickerDone) | Some(ControlAction::PickCustomAccent) => {
-                state.close_color_picker(true)
-            }
-            _ => {
-                if !rect_contains(state.picker_rect, x, y) {
-                    state.close_color_picker(true);
-                }
-            }
-        }
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        return;
-    }
-    if state.font_picker_open && rect_contains(state.scrollbar_track_rect, x, y) {
-        state.dragging_scrollbar = true;
-        let _ = SetCapture(hwnd);
-        scroll_to_track_y(state, y);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        return;
-    }
-
-    let action = state
-        .hit_regions
-        .iter()
-        .find(|r| rect_contains(r.rect, x, y))
-        .map(|r| r.action);
-    let Some(act) = action else {
-        if state.update_modal_open {
-            let busy = state.update_snapshot().0.is_busy_installing();
-            if !busy && !rect_contains(state.update_modal_rect, x, y) {
-                state.update_modal_open = false;
-                state.hovered = None;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            return;
-        }
-        if state.font_picker_open && !rect_contains(state.font_picker_rect, x, y) {
-            state.font_picker_open = false;
-            state.hovered = None;
-            state.dragging_scrollbar = false;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        return;
-    };
-
-    match act {
-        ControlAction::SetTheme(t) => {
-            if state.config.theme != t {
-                state.config.theme = t;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::SetLayout(l) => {
-            if state.config.layout != l {
-                state.config.layout = l;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::SetHighlight(h) => {
-            if state.config.highlight_style != h {
-                state.config.highlight_style = h;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::SetAccent(idx) => {
-            let next = if idx == 0 {
-                String::new()
-            } else {
-                ACCENT_PRESETS
-                    .get(idx - 1)
-                    .map(|&(_, hex)| hex.to_owned())
-                    .unwrap_or_default()
-            };
-            if state.config.accent_color != next {
-                state.config.accent_color = next;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::PickCustomAccent => {
-            state.open_color_picker();
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::ColorPickerSatVal
-        | ControlAction::ColorPickerHue
-        | ControlAction::ColorPickerDone
-        | ControlAction::ColorPickerCancel => {}
-        ControlAction::PickFont => {
-            if state.font_picker_open {
-                state.font_picker_open = false;
-                state.hovered = None;
-                state.dragging_scrollbar = false;
-            } else {
-                state.open_font_picker();
-            }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::SetFontCjkOnly(only) => {
-            if state.font_cjk_only != only {
-                state.font_cjk_only = only;
-                state.font_scroll = 0;
-                state.dragging_scrollbar = false;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        }
-        ControlAction::ClearFontSearch => {
-            state.font_search.clear();
-            state.font_scroll = 0;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::SelectFontItem(idx) => {
-            let items = state.filtered_font_items();
-            if let Some((_, chosen, _)) = items.get(idx) {
-                state.config.font_family = chosen.clone();
-                state.font_picker_open = false;
-                state.hovered = None;
-                state.dragging_scrollbar = false;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::FontSizeDec => {
-            if state.config.font_size > 12 {
-                state.config.font_size -= 1;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::FontSizeInc => {
-            if state.config.font_size < 22 {
-                state.config.font_size += 1;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::SetSelectedWeight(w) => {
-            if state.config.selected_weight != w {
-                state.config.selected_weight = w;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::PageSizeDec => {
-            if state.config.page_size > 3 {
-                state.config.page_size -= 1;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::PageSizeInc => {
-            if state.config.page_size < 9 {
-                state.config.page_size += 1;
-                state.persist_and_push();
-            }
-        }
-        ControlAction::ToggleDefaultPunct => {
-            state.config.default_chinese_punct = !state.config.default_chinese_punct;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleSmartEnglishPunct => {
-            state.config.smart_english_punct = !state.config.smart_english_punct;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleUnderscoreHalfwidth => {
-            state.config.underscore_halfwidth = !state.config.underscore_halfwidth;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleShift => {
-            state.config.shift_toggle = !state.config.shift_toggle;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleInitialUpper => {
-            state.config.initial_upper_english = !state.config.initial_upper_english;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleCaret => {
-            state.config.show_preedit_caret = !state.config.show_preedit_caret;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleToast => {
-            state.config.show_mode_toast = !state.config.show_mode_toast;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleLearning => {
-            state.config.learning_enabled = !state.config.learning_enabled;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleCsAiBoost => {
-            state.config.cs_ai_boost = !state.config.cs_ai_boost;
-            state.persist_and_push();
-        }
-        ControlAction::ToggleAutoCheckUpdates => {
-            state.config.auto_check_updates = !state.config.auto_check_updates;
-            state.persist_and_push();
-        }
-        ControlAction::CheckUpdatesNow => {
-            state.start_background_check(true);
-        }
-        ControlAction::OpenUpdateModal => {
-            state.update_modal_open = true;
-            state.hovered = None;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::CloseUpdateModal => {
-            if !state.update_snapshot().0.is_busy_installing() {
-                state.update_modal_open = false;
-                state.hovered = None;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        }
-        ControlAction::StartUpdateInstall => {
-            state.start_background_install();
-        }
-        ControlAction::DismissUpdateVersion => {
-            if let Some(rel) = state.update_snapshot().1 {
-                let state_path = default_update_state_path();
-                let mut st = UpdateState::load_from(&state_path);
-                st.dismissed_version = rel.version.clone();
-                let _ = st.save_atomic(&state_path);
-                state.status_note = format!("已忽略 v{} 更新提示", rel.version);
-            }
-            state.update_modal_open = false;
-            state.hovered = None;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::OpenReleasePage => {
-            let url = state
-                .update_snapshot()
-                .1
-                .map(|r| r.html_url)
-                .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-            open_url_in_browser(&url);
-        }
-        ControlAction::OpenUserDictLocation => {
-            let ok = open_user_dict_location(&state.config_path);
-            state.status_note = if ok {
-                "已打开本地词库目录".to_owned()
-            } else {
-                "打开本地词库目录失败".to_owned()
-            };
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-        ControlAction::ResetDefaults => {
-            state.config = ImeConfig::default();
-            state.persist_and_push();
-        }
-        ControlAction::CloseWindow => {
-            let _ = DestroyWindow(hwnd);
-        }
-    }
-}
-
-fn default_user_dict_path(config_path: &PathBuf) -> PathBuf {
-    if let Some(dir) = config_path.parent() {
-        if !dir.as_os_str().is_empty() {
-            return dir.join("user_dict.tsv");
-        }
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        if !local_app_data.is_empty() {
-            return PathBuf::from(local_app_data)
-                .join("Pyn")
-                .join("user_dict.tsv");
-        }
-    }
-    PathBuf::from("user_dict.tsv")
-}
-
-fn open_user_dict_location(config_path: &PathBuf) -> bool {
-    let dict_path = default_user_dict_path(config_path);
-    let dir = dict_path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let _ = std::fs::create_dir_all(&dir);
-
-    if dict_path.exists() {
-        Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", dict_path.display()))
-            .spawn()
-            .is_ok()
-    } else {
-        Command::new("explorer.exe").arg(&dir).spawn().is_ok()
-    }
-}
-
-unsafe fn paint_window(hwnd: HWND, hdc: HDC, state: &mut AppState) {
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
-    let dpi = GetDpiForWindow(hwnd);
-    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-
-    let mem_dc = CreateCompatibleDC(Some(hdc));
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-    let Ok(dib) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
-        let _ = DeleteDC(mem_dc);
-        return;
-    };
-    if bits_ptr.is_null() {
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem_dc);
-        return;
-    }
-    let old_bmp = SelectObject(mem_dc, dib.into());
-    let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), (w * h) as usize);
-    render_settings_surface(mem_dc, pixels, w, h, scale, state);
-    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(dib.into());
-    let _ = DeleteDC(mem_dc);
-}
-
-fn signed_lo_hi(lp: isize) -> (i32, i32) {
-    let x = ((lp & 0xFFFF) as u16) as i16 as i32;
-    let y = (((lp >> 16) & 0xFFFF) as u16) as i16 as i32;
-    (x, y)
-}
-
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = get_window_user_data(hwnd) as *mut AppState;
-    if msg == WM_ERASEBKGND {
-        return LRESULT(1);
-    }
-    if !ptr.is_null() {
-        let state = &mut *ptr;
-        match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                paint_window(hwnd, hdc, state);
-                let _ = EndPaint(hwnd, &ps);
-                return LRESULT(0);
-            }
-            WM_SETCURSOR => {
-                if ((lparam.0 & 0xFFFF) as u32) == HTCLIENT {
-                    if let Ok(cur) = LoadCursorW(
-                        None,
-                        if state.hovered.is_some() { IDC_HAND } else { IDC_ARROW },
-                    ) {
-                        SetCursor(Some(cur));
-                    }
-                    return LRESULT(1);
-                }
-            }
-            WM_MOUSEMOVE => {
-                if !state.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                    state.tracking_mouse = true;
-                }
-                let (x, y) = signed_lo_hi(lparam.0);
-                if state.picker_drag.is_some() {
-                    state.picker_drag_to(x, y);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-                if state.dragging_scrollbar && state.font_picker_open {
-                    scroll_to_track_y(state, y);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-                let hit = state
-                    .hit_regions
-                    .iter()
-                    .find(|r| rect_contains(r.rect, x, y))
-                    .map(|r| r.action);
-                if let Ok(cur) = LoadCursorW(None, if hit.is_some() { IDC_HAND } else { IDC_ARROW })
-                {
-                    SetCursor(Some(cur));
-                }
-                if hit != state.hovered {
-                    state.hovered = hit;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                return LRESULT(0);
-            }
-            WM_MOUSELEAVE => {
-                state.tracking_mouse = false;
-                if state.hovered.is_some() {
-                    state.hovered = None;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                return LRESULT(0);
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = signed_lo_hi(lparam.0);
-                handle_click(hwnd, state, x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                if state.picker_drag.take().is_some() {
-                    let _ = ReleaseCapture();
-                    state.picker_flush();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-                if state.dragging_scrollbar {
-                    state.dragging_scrollbar = false;
-                    let _ = ReleaseCapture();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-            }
-            WM_MOUSEWHEEL => {
-                if state.font_picker_open {
-                    let delta = ((wparam.0 >> 16) as u16) as i16;
-                    let step = ((delta.abs() as usize) / 120).max(1) * 3;
-                    let max_scroll = state
-                        .font_total_items
-                        .saturating_sub(state.font_visible_rows);
-                    if delta > 0 {
-                        state.font_scroll = state.font_scroll.saturating_sub(step);
-                    } else if delta < 0 {
-                        state.font_scroll = (state.font_scroll + step).min(max_scroll);
-                    }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
-            }
-            WM_CHAR => {
-                if state.color_picker_open {
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        state.picker_type_hex(ch);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                    return LRESULT(0);
-                }
-                if state.font_picker_open {
-                    let code = wparam.0 as u32;
-                    if code == 0x08 {
-                        if state.font_search.pop().is_some() {
-                            state.font_scroll = 0;
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    } else if let Some(ch) = char::from_u32(code) {
-                        if !ch.is_control() {
-                            state.font_search.push(ch);
-                            state.font_scroll = 0;
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    }
-                    return LRESULT(0);
-                }
-            }
-            WM_KEYDOWN => {
-                if state.update_modal_open {
-                    let vk = wparam.0 as u16;
-                    if vk == VK_ESCAPE.0 && !state.update_snapshot().0.is_busy_installing() {
-                        state.update_modal_open = false;
-                        state.hovered = None;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    }
-                }
-                if state.color_picker_open {
-                    let vk = wparam.0 as u16;
-                    if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
-                        if state.picker_drag.take().is_some() {
-                            let _ = ReleaseCapture();
-                        }
-                        state.close_color_picker(vk == VK_RETURN.0);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    }
-                }
-                if state.font_picker_open {
-                    let vk = wparam.0 as u16;
-                    let max_scroll = state
-                        .font_total_items
-                        .saturating_sub(state.font_visible_rows);
-                    let page = state.font_visible_rows.saturating_sub(1).max(1);
-                    if vk == VK_ESCAPE.0 {
-                        state.font_picker_open = false;
-                        state.hovered = None;
-                        state.dragging_scrollbar = false;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    } else if vk == VK_RETURN.0 {
-                        let items = state.filtered_font_items();
-                        if let Some((_, chosen, _)) = items.first() {
-                            state.config.font_family = chosen.clone();
-                            state.font_picker_open = false;
-                            state.hovered = None;
-                            state.dragging_scrollbar = false;
-                            state.persist_and_push();
-                        }
-                        return LRESULT(0);
-                    } else if vk == VK_UP.0 {
-                        state.font_scroll = state.font_scroll.saturating_sub(1);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    } else if vk == VK_DOWN.0 {
-                        state.font_scroll = (state.font_scroll + 1).min(max_scroll);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    } else if vk == VK_PRIOR.0 {
-                        state.font_scroll = state.font_scroll.saturating_sub(page);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    } else if vk == VK_NEXT.0 {
-                        state.font_scroll = (state.font_scroll + page).min(max_scroll);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        return LRESULT(0);
-                    }
-                }
-            }
-            WM_APP_UPDATE_EVENT => {
-                let (open_modal, close_win, status_override) = {
-                    let mut guard = state.update_shared.lock().unwrap();
-                    let open_m = guard.pending_open_modal;
-                    guard.pending_open_modal = false;
-                    let close_w = guard.pending_close_window;
-                    guard.pending_close_window = false;
-                    let st = guard.status_override.take();
-                    (open_m, close_w, st)
-                };
-                if let Some(note) = status_override {
-                    state.status_note = note;
-                }
-                if open_modal {
-                    state.update_modal_open = true;
-                    state.hovered = None;
-                }
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                if close_win {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return LRESULT(0);
-            }
-            WM_APP_SHOW_UPDATE_PROMPT => {
-                if state.update_snapshot().1.is_some() {
-                    state.update_modal_open = true;
-                    state.hovered = None;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                } else {
-                    state.start_background_check(true);
-                }
-                return LRESULT(0);
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            _ => {}
-        }
-    } else if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-fn render_offscreen_bmp_preview(
-    path: &str,
-    theme_override: Option<ThemeMode>,
-    layout_override: Option<CandidateLayout>,
-    highlight_override: Option<HighlightStyle>,
-    accent_override: Option<String>,
-    open_font_picker: bool,
-    open_color_picker: bool,
-    open_update_modal: bool,
-) -> Result<(), String> {
-    let (mut cfg, connected) = load_initial_config();
-    if let Some(t) = theme_override {
-        cfg.theme = t;
-    }
-    if let Some(l) = layout_override {
-        cfg.layout = l;
-    }
-    if let Some(hl) = highlight_override {
-        cfg.highlight_style = hl;
-    }
-    if let Some(accent) = accent_override {
-        cfg.accent_color = accent;
-        cfg = cfg.normalized();
-    }
-    let mut state = AppState::new(cfg, connected);
-    if open_font_picker {
-        state.open_font_picker();
-    }
-    if open_color_picker {
-        state.open_color_picker();
-    }
-    if open_update_modal {
-        let mut guard = state.update_shared.lock().unwrap();
-        guard.phase = UpdatePhase::Available;
-        guard.latest = Some(ReleaseInfo {
-            tag_name: "v0.1.2".to_owned(),
-            version: "0.1.2".to_owned(),
-            name: "Pyn 0.1.2".to_owned(),
-            body: "## 更新内容\n- 修复单字上文后接「了 / 的」候选排序\n- 新增 GitHub 自动检查更新与一键升级提示"
-                .to_owned(),
-            html_url: RELEASES_PAGE_URL.to_owned(),
-            windows_zip_url: Some(
-                "https://github.com/epstomai/Pyn-IME/releases/download/v0.1.2/Pyn-0.1.2-windows.zip"
-                    .to_owned(),
-            ),
-            windows_zip_name: Some("Pyn-0.1.2-windows.zip".to_owned()),
-            windows_zip_size: 96_501_669,
-            sha256sums_url: None,
-        });
-        drop(guard);
-        state.update_modal_open = true;
-    }
-    let scale = 1.5_f32;
-    let w = ((LOGICAL_W as f32) * scale).round() as i32;
-    let h = ((LOGICAL_H as f32) * scale).round() as i32;
-
-    unsafe {
-        let sdc = GetDC(None);
-        if sdc.is_invalid() {
-            return Err("GetDC failed".into());
-        }
-        let mdc = CreateCompatibleDC(Some(sdc));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-        let dib = CreateDIBSection(Some(sdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-            .map_err(|e| format!("CreateDIBSection: {e}"))?;
-        let old_bmp = SelectObject(mdc, dib.into());
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), (w * h) as usize);
-        render_settings_surface(mdc, pixels, w, h, scale, &mut state);
-        let _ = GdiFlush();
-
-        let row_bytes = (w * 4) as u32;
-        let img_bytes = row_bytes * (h as u32);
-        let file_size = 54 + img_bytes;
-        let mut bmp = Vec::with_capacity(file_size as usize);
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&file_size.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&54u32.to_le_bytes());
-        bmp.extend_from_slice(&40u32.to_le_bytes());
-        bmp.extend_from_slice(&w.to_le_bytes());
-        bmp.extend_from_slice(&(-h).to_le_bytes());
-        bmp.extend_from_slice(&1u16.to_le_bytes());
-        bmp.extend_from_slice(&32u16.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&img_bytes.to_le_bytes());
-        bmp.extend_from_slice(&0i32.to_le_bytes());
-        bmp.extend_from_slice(&0i32.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        for &p in pixels.iter() {
-            bmp.extend_from_slice(&p.to_le_bytes());
-        }
-        std::fs::write(path, bmp).map_err(|e| format!("write {path}: {e}"))?;
-
-        SelectObject(mdc, old_bmp);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mdc);
-        ReleaseDC(None, sdc);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod picker_tests {
-    use super::*;
-
-    #[test]
-    fn hsv_roundtrip_matches_presets() {
-        for &(_, hex) in ACCENT_PRESETS {
-            let c = parse_hex_color(hex).unwrap();
-            let (h, s, v) = rgb_to_hsv(c);
-            assert_eq!(hsv_to_rgb(h, s, v), c, "{hex}");
-        }
-        assert_eq!(hsv_to_rgb(0.0, 0.0, 1.0), (255, 255, 255));
-        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), (255, 0, 0));
-        assert_eq!(hsv_to_rgb(120.0, 1.0, 0.0), (0, 0, 0));
-    }
-}
-
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let mut snap = snapshot::SnapshotOpts::default();
     let mut preview_path: Option<String> = None;
-    let mut theme_override: Option<ThemeMode> = None;
-    let mut layout_override: Option<CandidateLayout> = None;
-    let mut highlight_override: Option<HighlightStyle> = None;
-    let mut accent_override: Option<String> = None;
-    let mut open_font_picker = false;
-    let mut open_color_picker = false;
-    let mut open_update_modal = false;
+    let mut probe_path: Option<String> = None;
+    let mut probe_export: Option<String> = None;
+    let mut probe_import: Option<String> = None;
+    let mut pipe_override: Option<String> = None;
     let mut update_prompt = false;
+    let int_arg = |v: Option<String>| v.and_then(|s| s.trim().parse::<i32>().ok());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--render-preview" => {
-                preview_path = args.next();
+            // Hidden test hooks; see `snapshot.rs`.
+            "--render-preview" | "--snapshot" => preview_path = args.next(),
+            "--ipc-probe" => probe_path = args.next(),
+            "--probe-export" => probe_export = args.next(),
+            "--probe-import" => probe_import = args.next(),
+            "--live" => snap.live = true,
+            "--pipe" => pipe_override = args.next(),
+            "--open-font-picker" => snap.open_font_picker = true,
+            "--open-color-picker" => snap.open_color_picker = true,
+            "--open-update-modal" => snap.open_update_modal = true,
+            "--width" => snap.width = int_arg(args.next()).unwrap_or(snap.width),
+            "--height" => snap.height = int_arg(args.next()).unwrap_or(snap.height),
+            "--full" => snap.height = 0,
+            "--dpi" => snap.dpi = int_arg(args.next()).unwrap_or(144).clamp(48, 480) as u32,
+            "--scroll" => snap.scroll = int_arg(args.next()).unwrap_or(0),
+            "--tab" => snap.tabs = int_arg(args.next()).unwrap_or(1).max(0) as usize,
+            "--hover" => {
+                snap.hover = args.next().and_then(|v| {
+                    let (x, y) = v.split_once(',')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                })
             }
-            "--open-font-picker" => {
-                open_font_picker = true;
+            "--page" => {
+                if let Some(page) = args.next().and_then(|p| Page::from_arg(&p)) {
+                    snap.page = page;
+                }
             }
-            "--open-color-picker" => {
-                open_color_picker = true;
+            "--high-contrast" => snap.high_contrast = true,
+            "--confirm" => {
+                snap.confirm = match args.next().as_deref() {
+                    Some("reset") => Some(ConfirmKind::ResetDefaults),
+                    Some("clear") => Some(ConfirmKind::ClearDict),
+                    _ => None,
+                }
             }
-            "--open-update-modal" => {
-                open_update_modal = true;
+            "--service" => {
+                snap.service = match args.next().as_deref() {
+                    Some("stopped") => service::SvcState::NotRunning,
+                    Some("starting") => service::SvcState::Starting,
+                    Some("loading") => service::SvcState::Loading,
+                    Some("unresponsive") => service::SvcState::Unresponsive,
+                    Some("unknown") => service::SvcState::Unknown,
+                    _ => service::SvcState::Running,
+                }
             }
-            "--update-prompt" => {
-                update_prompt = true;
+            "--dict-warning" => snap.dict_warning = true,
+            "--dict-sample" => snap.dict_sample = true,
+            "--dict-checked" => snap.dict_checked = int_arg(args.next()).unwrap_or(0).max(0) as usize,
+            "--dict-query" => snap.dict_query = args.next(),
+            "--dict-error" => {
+                snap.dict_failure = args.next().map(|e| match e.as_str() {
+                    "unsupported" => service::Failure::Unsupported,
+                    "timeout" => service::Failure::TimedOut,
+                    "loading" => service::Failure::Loading,
+                    _ => service::Failure::Server(e),
+                })
             }
+            "--update-prompt" => update_prompt = true,
             "--accent" => {
                 // `--accent none` forces the monochrome default.
-                accent_override = args.next().map(|a| if a == "none" { String::new() } else { a });
+                snap.accent = args.next().map(|a| if a == "none" { String::new() } else { a });
             }
             "--theme" => {
-                if let Some(t) = args.next() {
-                    theme_override = match t.as_str() {
-                        "dark" => Some(ThemeMode::Dark),
-                        "light" => Some(ThemeMode::Light),
-                        "auto" => Some(ThemeMode::Auto),
-                        _ => None,
-                    };
+                snap.theme = match args.next().as_deref() {
+                    Some("dark") => Some(ThemeMode::Dark),
+                    Some("light") => Some(ThemeMode::Light),
+                    Some("auto") => Some(ThemeMode::Auto),
+                    _ => None,
                 }
             }
             "--layout" => {
-                if let Some(l) = args.next() {
-                    layout_override = match l.as_str() {
-                        "horizontal" => Some(CandidateLayout::Horizontal),
-                        "vertical" => Some(CandidateLayout::Vertical),
-                        _ => None,
-                    };
+                snap.layout = match args.next().as_deref() {
+                    Some("horizontal") => Some(CandidateLayout::Horizontal),
+                    Some("vertical") => Some(CandidateLayout::Vertical),
+                    _ => None,
                 }
             }
             "--highlight" => {
-                if let Some(hl) = args.next() {
-                    highlight_override = match hl.as_str() {
-                        "subtle" => Some(HighlightStyle::Subtle),
-                        "inverted" => Some(HighlightStyle::Inverted),
-                        _ => None,
-                    };
+                snap.highlight = match args.next().as_deref() {
+                    Some("subtle") => Some(HighlightStyle::Subtle),
+                    Some("inverted") => Some(HighlightStyle::Inverted),
+                    _ => None,
                 }
             }
             _ => {}
         }
     }
-    if let Some(ref path) = preview_path {
-        if let Err(err) = render_offscreen_bmp_preview(
-            path,
-            theme_override,
-            layout_override,
-            highlight_override,
-            accent_override,
-            open_font_picker,
-            open_color_picker,
-            open_update_modal,
-        ) {
+    let has_pipe_override = pipe_override.is_some();
+    if let Some(name) = pipe_override {
+        service::set_pipe_override(name);
+    }
+    if let Some(out) = probe_path {
+        // Never probe the user's own server.
+        if !has_pipe_override {
+            eprintln!("--ipc-probe needs --pipe <test pipe name>");
+            std::process::exit(2);
+        }
+        if let Err(err) = snapshot::ipc_probe(&out, probe_export.as_deref(), probe_import.as_deref()) {
+            eprintln!("ipc probe failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(path) = preview_path {
+        // Snapshots never talk to the user's server (a `--pipe` given above takes precedence).
+        service::set_pipe_override(format!(r"\\.\pipe\PynSettingsSnapshot_{}", std::process::id()));
+        snap.path = path;
+        if let Err(err) = snapshot::render_snapshot(&snap) {
             eprintln!("render preview failed: {err}");
             std::process::exit(1);
         }
@@ -4664,7 +3358,7 @@ fn main() {
     let icon_big = unsafe {
         LoadImageW(
             Some(hinst),
-            PCWSTR(1usize as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON),
             GetSystemMetrics(SM_CYICON),
@@ -4676,7 +3370,7 @@ fn main() {
     let icon_sm = unsafe {
         LoadImageW(
             Some(hinst),
-            PCWSTR(1usize as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
@@ -4689,7 +3383,7 @@ fn main() {
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(wnd_proc),
+        lpfnWndProc: Some(window::wnd_proc),
         hInstance: hinst,
         hIcon: icon_big,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).ok() }.unwrap_or_default(),
@@ -4701,50 +3395,21 @@ fn main() {
         RegisterClassExW(&wc);
     }
 
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let (cfg, connected) = load_initial_config();
+    let (cfg, connected) = load_initial_config(false);
     let mut app_state = Box::new(AppState::new(cfg, connected));
+    app_state.high_contrast = sys::high_contrast_enabled();
 
-    let dpi = unsafe {
-        let sdc = GetDC(None);
-        let d = if !sdc.is_invalid() {
-            let x = GetDeviceCaps(Some(sdc), LOGPIXELSX);
-            ReleaseDC(None, sdc);
-            x
-        } else {
-            96
-        };
-        d.max(96) as u32
-    };
-    let scale = dpi as f32 / 96.0;
-    let client_w = ((LOGICAL_W as f32) * scale).round() as i32;
-    let client_h = ((LOGICAL_H as f32) * scale).round() as i32;
-    let mut wr = RECT {
-        left: 0,
-        top: 0,
-        right: client_w,
-        bottom: client_h,
-    };
-    unsafe {
-        let _ = AdjustWindowRectEx(&mut wr, style, false, Default::default());
-    }
-    let outer_w = wr.right - wr.left;
-    let outer_h = wr.bottom - wr.top;
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let wx = ((sw - outer_w) / 2).max(0);
-    let wy = ((sh - outer_h) / 2).max(0);
-
+    let (wx, wy, ww, wh) = window::initial_placement();
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            Default::default(),
+            WINDOW_EX_STYLE(0),
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(tit_w.as_ptr()),
-            style,
+            WS_OVERLAPPEDWINDOW,
             wx,
             wy,
-            outer_w,
-            outer_h,
+            ww,
+            wh,
             None,
             None,
             Some(hinst),
@@ -4755,6 +3420,10 @@ fn main() {
     };
 
     app_state.hwnd = hwnd;
+    app_state.dpi = match unsafe { GetDpiForWindow(hwnd) } {
+        0 => 96,
+        d => d,
+    };
     let state_ptr = (&mut *app_state as *mut AppState) as isize;
     unsafe {
         set_window_user_data(hwnd, state_ptr);
@@ -4769,6 +3438,7 @@ fn main() {
     sync_titlebar_theme(
         hwnd,
         app_state.config.theme,
+        app_state.high_contrast,
         &mut app_state.last_dark_titlebar,
     );
 
@@ -4786,6 +3456,11 @@ fn main() {
     }
 
     unsafe {
+        SetTimer(Some(hwnd), TIMER_SERVICE_POLL, 400, None);
+    }
+    app_state.poll_service();
+
+    unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -4797,5 +3472,22 @@ fn main() {
             DispatchMessageW(&msg);
         }
         set_window_user_data(hwnd, 0);
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn hsv_roundtrip_matches_presets() {
+        for &(_, hex) in ACCENT_PRESETS {
+            let c = parse_hex_color(hex).unwrap();
+            let (h, s, v) = rgb_to_hsv(c);
+            assert_eq!(hsv_to_rgb(h, s, v), c, "{hex}");
+        }
+        assert_eq!(hsv_to_rgb(0.0, 0.0, 1.0), (255, 255, 255));
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), (255, 0, 0));
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 0.0), (0, 0, 0));
     }
 }

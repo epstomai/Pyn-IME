@@ -1,23 +1,25 @@
 //! Synchronous TSF `ITfEditSession` implementations for context reading, composition, and commit.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{
-    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4, VT_UNKNOWN,
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition, ITfContextView,
-    ITfEditSession,
+    ITfEditSession, ITfInputScope, InputScope, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN,
+    IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, IS_PRIVATE,
     ITfEditSession_Impl, ITfInsertAtSelection, ITfRange, GUID_PROP_ATTRIBUTE,
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, GA_ROOT};
-use windows_core::{implement, BOOL, Interface, Result};
+use windows_core::{implement, IUnknown, BOOL, Interface, Result};
 
 use crate::debug_log::tsf_log;
 
@@ -186,18 +188,34 @@ fn clear_display_attr(context: &ITfContext, ec: u32, range: &ITfRange) {
     }
 }
 
+/// What [`ReadContextAndCaretSession`] found.
+#[derive(Debug, Clone, Default)]
+pub struct ContextRead {
+    /// Up to 32 UTF-16 units before the caret (empty in private fields).
+    pub text: String,
+    pub caret: Option<RECT>,
+    /// The field declares a password / PIN / private input scope.
+    pub private: bool,
+    /// Nothing is selected: the selection is an insertion point (`false` when unknown or while
+    /// composing).
+    pub collapsed: bool,
+}
+
+/// Reads the text before the caret, the caret rectangle, whether the field is private (see
+/// [`is_private_input_scope`]; private fields never have their text read) and whether the
+/// selection is empty.
 #[implement(ITfEditSession)]
 pub struct ReadContextAndCaretSession {
     context: ITfContext,
     composition: Option<ITfComposition>,
-    out: Rc<RefCell<(String, Option<RECT>)>>,
+    out: Rc<RefCell<ContextRead>>,
 }
 
 impl ReadContextAndCaretSession {
     pub fn new(
         context: ITfContext,
         composition: Option<ITfComposition>,
-        out: Rc<RefCell<(String, Option<RECT>)>>,
+        out: Rc<RefCell<ContextRead>>,
     ) -> Self {
         Self {
             context,
@@ -223,16 +241,62 @@ fn read_preceding_context(ec: u32, base_range: &ITfRange) -> String {
     String::new()
 }
 
+/// Input scopes whose text must never be learned or sent to the engine as context.
+const PRIVATE_INPUT_SCOPES: [InputScope; 5] = [
+    IS_PASSWORD,
+    IS_NUMERIC_PASSWORD,
+    IS_NUMERIC_PIN,
+    IS_ALPHANUMERIC_PIN,
+    IS_PRIVATE,
+];
+
+/// Whether the field at `range` declares a password / PIN / private (InPrivate, incognito)
+/// input scope through `GUID_PROP_INPUTSCOPE`.
+fn is_private_input_scope(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
+    let Ok(prop) = (unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) }) else {
+        return false;
+    };
+    let Ok(mut var) = (unsafe { prop.GetValue(ec, range) }) else {
+        return false;
+    };
+    let unk: Option<IUnknown> = unsafe {
+        if var.Anonymous.Anonymous.vt == VT_UNKNOWN {
+            (*var.Anonymous.Anonymous.Anonymous.punkVal).clone()
+        } else {
+            None
+        }
+    };
+    unsafe {
+        let _ = VariantClear(&mut var);
+    }
+    let Some(scope) = unk.and_then(|u| u.cast::<ITfInputScope>().ok()) else {
+        return false;
+    };
+    let mut scopes: *mut InputScope = std::ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { scope.GetInputScopes(&mut scopes, &mut count) }.is_err() || scopes.is_null() {
+        return false;
+    }
+    let private = unsafe { std::slice::from_raw_parts(scopes, count as usize) }
+        .iter()
+        .any(|s| PRIVATE_INPUT_SCOPES.contains(s));
+    unsafe { CoTaskMemFree(Some(scopes as *const core::ffi::c_void)) };
+    private
+}
+
 impl ITfEditSession_Impl for ReadContextAndCaretSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let mut ctx_str = String::new();
-        let mut caret_rect = None;
-
+        let mut read = ContextRead::default();
         if let Ok(base_range) = get_anchor_range(&self.context, ec, self.composition.as_ref()) {
-            caret_rect = get_caret_rect(&self.context, ec, &base_range);
-            ctx_str = read_preceding_context(ec, &base_range);
+            read.caret = get_caret_rect(&self.context, ec, &base_range);
+            read.private = is_private_input_scope(&self.context, ec, &base_range);
+            if !read.private {
+                read.text = read_preceding_context(ec, &base_range);
+            }
+            read.collapsed = self.composition.is_none()
+                && unsafe { base_range.IsEmpty(ec) }.is_ok_and(|empty| empty.as_bool());
         }
-        *self.out.borrow_mut() = (ctx_str, caret_rect);
+        *self.out.borrow_mut() = read;
         Ok(())
     }
 }
@@ -263,9 +327,11 @@ pub struct UpdateCompositionSession {
     display_attr_atom: u32,
     caret_out: Rc<RefCell<Option<RECT>>>,
     context_out: Rc<RefCell<Option<String>>>,
+    private_out: Rc<Cell<bool>>,
 }
 
 impl UpdateCompositionSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context: ITfContext,
         composition_slot: Rc<RefCell<Option<ITfComposition>>>,
@@ -274,6 +340,7 @@ impl UpdateCompositionSession {
         display_attr_atom: u32,
         caret_out: Rc<RefCell<Option<RECT>>>,
         context_out: Rc<RefCell<Option<String>>>,
+        private_out: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             context,
@@ -283,6 +350,7 @@ impl UpdateCompositionSession {
             display_attr_atom,
             caret_out,
             context_out,
+            private_out,
         }
     }
 }
@@ -342,11 +410,17 @@ impl ITfEditSession_Impl for UpdateCompositionSession_Impl {
         apply_display_attr(&self.context, ec, &range, self.display_attr_atom);
         let _ = set_selection_to_end(&self.context, ec, &range);
         let caret = get_caret_rect(&self.context, ec, &range);
-        let ctx_str = read_preceding_context(ec, &range);
+        let private = is_private_input_scope(&self.context, ec, &range);
+        let ctx_str = if private {
+            String::new()
+        } else {
+            read_preceding_context(ec, &range)
+        };
 
         *self.composition_slot.borrow_mut() = Some(comp);
         *self.caret_out.borrow_mut() = caret;
         *self.context_out.borrow_mut() = Some(ctx_str);
+        self.private_out.set(private);
         Ok(())
     }
 }
@@ -421,17 +495,26 @@ impl ITfEditSession_Impl for CommitCompositionSession_Impl {
     }
 }
 
+/// Ends the existing composition, replacing its text with `keep` (empty = discard everything
+/// typed). Unlike [`CommitCompositionSession`] it never inserts text when the composition is gone.
 #[implement(ITfEditSession)]
 pub struct CancelCompositionSession {
     context: ITfContext,
     composition: Option<ITfComposition>,
+    keep: Vec<u16>,
 }
 
 impl CancelCompositionSession {
     pub fn new(context: ITfContext, composition: Option<ITfComposition>) -> Self {
+        Self::keeping(context, composition, "")
+    }
+
+    /// Like [`Self::new`], but leaves `keep` (e.g. already locked Chinese) in the document.
+    pub fn keeping(context: ITfContext, composition: Option<ITfComposition>, keep: &str) -> Self {
         Self {
             context,
             composition,
+            keep: keep.encode_utf16().collect(),
         }
     }
 }
@@ -441,7 +524,7 @@ impl ITfEditSession_Impl for CancelCompositionSession_Impl {
         if let Some(ref comp) = self.composition {
             let range = unsafe { comp.GetRange()? };
             clear_display_attr(&self.context, ec, &range);
-            unsafe { range.SetText(ec, 0, &[])? };
+            unsafe { range.SetText(ec, 0, &self.keep)? };
             let _ = set_selection_to_end(&self.context, ec, &range);
             unsafe { comp.EndComposition(ec)? };
         }

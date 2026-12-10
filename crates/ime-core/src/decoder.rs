@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use crate::model::{ContextState, LexEntry, Model, EOS_ID, NONE_ID};
 use crate::pinyin::{
-    build_dag, build_dag_with_abbrev, is_standard_pinyin_prefix, pack_abbrev_tail, pack_exact,
-    pack_initials, syllable_matches_digraph, syllable_str, DagEdgeKind, PinyinDag, SpanPron,
+    add_fuzzy_edges, add_typo_edges, build_dag, build_dag_with_abbrev, is_standard_pinyin_prefix,
+    pack_abbrev_tail, pack_exact, pack_initials, syllable_matches_digraph, syllable_str,
+    typo_correction_applicable, AltEdge, AltKind, DagEdgeKind, FuzzyRules, PinyinDag, SpanPron,
     SYLLABLES,
 };
 use crate::reranker::Reranker;
@@ -16,6 +17,28 @@ const SINGLE_EXACT_EOS_SCALE: f32 = 0.58;
 const SINGLE_ABBREV_JOIN_PENALTY: f32 = 2.5;
 const SINGLE_ABBREV_UNIGRAM_WEIGHT: f32 = 0.55;
 const MULTI_ABBREV_NEURAL_EOS_SCALE: f32 = 0.41;
+/// Single characters kept per fuzzy / typo syllable span (exact syllables keep
+/// `max_span_exact_char`): a penalized alternative only wins with a common character.
+const ALT_SPAN_CHAR_KEEP: usize = 8;
+const WHOLE_SYLLABLE_ALT_SCALE: f32 = 2.0;
+const ALT_REPEAT_SCALE: f32 = 0.25;
+
+/// Penalty of a fuzzy / typo syllable used as a single character. One fuzzy syllable is weak
+/// evidence (`si` read as 是 beside 四月 in `dousiyue`), so it pays `WHOLE_SYLLABLE_ALT_SCALE`
+/// times its penalty; typo syllables have no exact competitor and keep theirs.
+fn single_char_alt_penalty(alt: &AltEdge) -> f32 {
+    match alt.kind {
+        AltKind::Fuzzy => alt.penalty * WHOLE_SYLLABLE_ALT_SCALE,
+        AltKind::Typo => alt.penalty,
+    }
+}
+
+/// Penalty of a word reading several alternative syllables: the costliest one in full, the
+/// others at `ALT_REPEAT_SCALE`, since a speaker who merges n/l merges it throughout the word
+/// (`liulai` -> 牛奶). Exact spans (`0, 0`) stay at exactly `0.0`.
+fn repeated_alt_penalty(sum: f32, max: f32) -> f32 {
+    max + ALT_REPEAT_SCALE * (sum - max)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecoderConfig {
@@ -32,9 +55,17 @@ pub struct DecoderConfig {
     pub neural_weight: f32,
     pub neural_eos_weight: f32,
     pub rerank_top_k: usize,
-    pub fuzzy_enabled: bool,
+    /// Fuzzy-pinyin equivalences to accept (empty = exact pinyin only).
+    pub fuzzy_rules: FuzzyRules,
     pub typo_correction_enabled: bool,
     pub cs_ai_boost: bool,
+    /// Score penalty (natural log) per fuzzy rule applied to a syllable. Large enough that typed
+    /// exact pinyin keeps the top slot (the `precedence` gate holds from about 6.5 with the
+    /// reranker on), so a fuzzy reading wins only when the exact one reads as nonsense.
+    pub fuzzy_penalty: f32,
+    /// Score penalty per typo correction (higher than `abbrev_penalty`, so a correction does not
+    /// beat a genuine abbreviation).
+    pub typo_penalty: f32,
 }
 
 impl Default for DecoderConfig {
@@ -53,9 +84,11 @@ impl Default for DecoderConfig {
             neural_weight: 0.45,
             neural_eos_weight: 0.85,
             rerank_top_k: 10,
-            fuzzy_enabled: false,
+            fuzzy_rules: FuzzyRules::NONE,
             typo_correction_enabled: false,
             cs_ai_boost: false,
+            fuzzy_penalty: 6.5,
+            typo_penalty: 10.0,
         }
     }
 }
@@ -106,6 +139,8 @@ struct SpanEdge {
     pron: SpanPron,
     user_boost: f32,
     domain_boost: f32,
+    /// Fuzzy / typo penalty of the alternative syllables in the span (0 for exact pinyin).
+    penalty: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +253,49 @@ struct ScoredCandidate {
     has_oov: bool,
 }
 
+/// The pinyin DAG of `keys` plus the fuzzy-pinyin / typo-correction alternatives `cfg` enables.
+/// Without them this is exactly `build_dag`.
+fn build_decode_dag(keys: &str, cfg: &DecoderConfig) -> PinyinDag {
+    let mut dag = build_dag(keys);
+    add_alternatives(&mut dag, keys, cfg);
+    dag
+}
+
+fn add_alternatives(dag: &mut PinyinDag, keys: &str, cfg: &DecoderConfig) {
+    if dag.len == 0 {
+        return;
+    }
+    if !cfg.fuzzy_rules.is_empty() {
+        add_fuzzy_edges(dag, keys, cfg.fuzzy_rules, cfg.fuzzy_penalty);
+    }
+    if cfg.typo_correction_enabled && typo_correction_applicable(keys) {
+        add_typo_edges(dag, keys, cfg.typo_penalty);
+    }
+}
+
+/// Exact single-syllable lexicon entries for the alternatives spanning the whole input, with
+/// their pronunciation and penalty. A syllable typed on its own gives no context to outweigh an
+/// alternative, so its penalty is scaled by `WHOLE_SYLLABLE_ALT_SCALE`: the exact characters stay
+/// first and the alternatives follow.
+fn whole_input_alt_sources<'m>(
+    model: &'m Model,
+    dag: &PinyinDag,
+) -> Vec<(&'m [LexEntry], SpanPron, f32)> {
+    let mut out = Vec::new();
+    for alt in dag.alts_from(0).iter().filter(|a| a.end == dag.len) {
+        if let Some(key) = pack_exact(&[alt.syl]) {
+            let mut syls = [0; 6];
+            syls[0] = alt.syl;
+            out.push((
+                model.exact.lookup(key),
+                SpanPron::Exact { len: 1, syls },
+                single_char_alt_penalty(alt),
+            ));
+        }
+    }
+    out
+}
+
 fn effective_eos_weight(dag: &PinyinDag, has_context: bool, cfg: &DecoderConfig) -> f32 {
     if has_context || (cfg.short_nocontext_eos_weight - cfg.eos_weight).abs() < 1e-6 {
         return cfg.eos_weight;
@@ -264,6 +342,124 @@ pub fn decode_with_reranker(
     decode_with_user(model, reranker, None, keys, context_text, limit, cfg).candidates
 }
 
+/// Lone characters never offered as a next word: particles, interjections and bound forms that
+/// mean nothing on their own after a commit.
+const PREDICT_SKIP_CHARS: &str = "的地得了着过吗呢吧啊呀啦嘛哦么呃嗯哈哎唉噢呗咯哟喽嘞哇嘿哼呵之其所";
+/// Natural-log probability below which a continuation is not worth showing.
+const PREDICT_MIN_LOGP: f32 = -8.5;
+/// Show only continuations within this distance of the best one.
+const PREDICT_MAX_SPREAD: f32 = 4.0;
+/// Multi-character words are preferred over equally likely single characters.
+const PREDICT_SINGLE_CHAR_COST: f32 = 0.7;
+
+/// Next-word suggestions after a commit, before the user types anything (most likely first).
+/// `context` is the text before the caret; `user` adds learned continuations when present.
+/// Returns at most `limit` words, or nothing when there is no confident continuation.
+///
+/// Reads the trigram / bigram continuations of the last context words straight from the model
+/// (Kneser-Ney back-off: `p(w | h1 h2)` from the trigram list, else back-off weight + bigram),
+/// adds the user's learned bigram boost, and keeps Chinese words only: no punctuation, `<eos>`,
+/// Latin or digits, no lone particles / interjections, no repeat of the last word. Nothing is
+/// predicted at the start of a sentence or after punctuation.
+pub fn predict_next_words(
+    model: &Model,
+    context: &str,
+    user: Option<&UserMemory>,
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let ctx = model.context_state(context);
+    let (h1, h2) = (ctx.h1, ctx.h2);
+    if !ctx.has_context || h2 == NONE_ID || h2 < crate::model::FIRST_REAL_WORD_ID {
+        return Vec::new();
+    }
+    let user = user.filter(|u| !u.is_empty() && u.config().enabled);
+    // Pre-select by probability alone (cheap), then filter the survivors by text.
+    let want = (limit * 6).max(24);
+
+    let mut scored: Vec<(f32, u32)> = Vec::with_capacity(want * 2);
+    let (tri_start, tri_end, bg_bow) = model.trigram_meta(h1, h2);
+    let tri_words = &model.trigram_w3[tri_start as usize..tri_end as usize];
+    let tri_logps = &model.trigram_logp[tri_start as usize..tri_end as usize];
+    top_by_score(
+        tri_words.iter().copied().zip(tri_logps.iter().copied()),
+        want,
+        &mut scored,
+    );
+    if let (Some(&bg_start), Some(&bg_end)) = (
+        model.bigram_offsets.get(h2 as usize),
+        model.bigram_offsets.get(h2 as usize + 1),
+    ) {
+        let (bg_start, bg_end) = (bg_start as usize, bg_end as usize);
+        let bg_words = &model.bigram_w2[bg_start..bg_end];
+        let bg_logps = &model.bigram_logp[bg_start..bg_end];
+        // Words with a trigram keep the trigram estimate; the rest back off.
+        top_by_score(
+            bg_words
+                .iter()
+                .copied()
+                .zip(bg_logps.iter().map(|&lp| bg_bow + lp))
+                .filter(|&(w, _)| tri_words.binary_search(&w).is_err()),
+            want,
+            &mut scored,
+        );
+    }
+
+    let last_word = model.word_str(h2);
+    let mut out: Vec<(f32, u32, &str)> = Vec::with_capacity(scored.len());
+    for (logp, w) in scored {
+        if w < crate::model::FIRST_REAL_WORD_ID || out.iter().any(|x| x.1 == w) {
+            continue;
+        }
+        let word = model.word_str(w);
+        let mut chars = word.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        let single = chars.clone().next().is_none();
+        let meaningless_char =
+            single && (PREDICT_SKIP_CHARS.contains(first) || model.is_protected_function_word(w));
+        if word == last_word || meaningless_char || !word.chars().all(crate::model::is_hanzi) {
+            continue;
+        }
+        let boost = user.map_or(0.0, |u| u.active_bigram_boost(h2, word));
+        let score = logp + boost - if single { PREDICT_SINGLE_CHAR_COST } else { 0.0 };
+        out.push((score, w, word));
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let Some(&(best, _, _)) = out.first() else {
+        return Vec::new();
+    };
+    if best < PREDICT_MIN_LOGP {
+        return Vec::new();
+    }
+    out.into_iter()
+        .take_while(|&(score, _, _)| score >= best - PREDICT_MAX_SPREAD)
+        .take(limit)
+        .map(|(_, _, word)| word.to_owned())
+        .collect()
+}
+
+/// Appends the `keep` highest-scoring `(word, logp)` pairs of `items` to `out` as `(logp, word)`.
+fn top_by_score(items: impl Iterator<Item = (u32, f32)>, keep: usize, out: &mut Vec<(f32, u32)>) {
+    let base = out.len();
+    for (w, logp) in items {
+        if out.len() - base < keep {
+            out.push((logp, w));
+            if out.len() - base == keep {
+                out[base..].sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+        } else if logp > out[out.len() - 1].0 {
+            // Insert in order, dropping the current worst.
+            let pos = base + out[base..].partition_point(|x| x.0 >= logp);
+            out.pop();
+            out.insert(pos, (logp, w));
+        }
+    }
+}
+
 pub fn decode_with_user(
     model: &Model,
     reranker: Option<&Reranker>,
@@ -277,7 +473,7 @@ pub fn decode_with_user(
         return DecodeOutcome::default();
     }
     let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
-    let dag = build_dag(keys);
+    let dag = build_decode_dag(keys, cfg);
     if dag.len == 0 {
         return learned_english_plain_outcome(active_user, keys, limit).unwrap_or_default();
     }
@@ -359,7 +555,7 @@ pub fn decode_rich_with_user(
         return RichDecodeOutcome::default();
     }
     let active_user = user.filter(|u| !u.is_empty() && u.config().enabled);
-    let dag = build_dag(keys);
+    let dag = build_decode_dag(keys, cfg);
     if dag.len == 0 {
         return learned_english_rich_outcome(active_user, keys, limit).unwrap_or_default();
     }
@@ -471,7 +667,8 @@ pub fn decode_rich_with_user(
         && !beam_res.beams[dag.len].is_empty()
         && has_unjoined_zero_initial_syllable(&dag, &beam_res)
     {
-        let alt_dag = build_dag_with_abbrev(keys);
+        let mut alt_dag = build_dag_with_abbrev(keys);
+        add_alternatives(&mut alt_dag, keys, cfg);
         let (alt_spans_to, alt_oov_pool) = collect_spans(model, &alt_dag, active_user, cfg);
         let alt_beam_res = run_beam_search(
             model,
@@ -652,14 +849,15 @@ pub fn decode_rich_with_user(
                         + cfg.reading_weight * sp.reading_logp
                         + sp.domain_boost
                         + sp.user_boost
-                        + bg_boost;
+                        + bg_boost
+                        - sp.penalty;
                     (w.to_owned(), s)
                 }
                 SpanWord::UserOov(idx) => {
                     let w = &oov_pool[idx];
                     let lm = model.oov_transition_logp(ctx.h2);
                     let bg_boost = active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, w));
-                    (w.clone(), lm + sp.user_boost + bg_boost)
+                    (w.clone(), lm + sp.user_boost + bg_boost - sp.penalty)
                 }
             };
             direct_scored.push((score, text));
@@ -742,6 +940,19 @@ pub fn decode_rich_with_user(
                 &ctx,
                 edge.kind,
                 cfg,
+                None,
+                &mut primary_cands,
+            );
+        }
+    }
+    for alt in dag.alts_from(0) {
+        if alt.end == primary_first_end {
+            collect_single_char_entries_for_edge(
+                model,
+                &ctx,
+                DagEdgeKind::Exact(alt.syl),
+                cfg,
+                Some(single_char_alt_penalty(alt)),
                 &mut primary_cands,
             );
         }
@@ -764,7 +975,7 @@ pub fn decode_rich_with_user(
     alt_edges.sort_by(|a, b| b.0.cmp(&a.0));
     for (alt_end, alt_kind) in alt_edges {
         let mut alt_cands = Vec::new();
-        collect_single_char_entries_for_edge(model, &ctx, alt_kind, cfg, &mut alt_cands);
+        collect_single_char_entries_for_edge(model, &ctx, alt_kind, cfg, None, &mut alt_cands);
         if !alt_cands.is_empty() {
             char_groups.push((dag.raw_consumed_len(alt_end), alt_cands));
         }
@@ -1254,7 +1465,8 @@ fn run_beam_search(
                         let local_acoustic = cfg.reading_weight * span.reading_logp
                             + span.domain_boost
                             - cfg.word_penalty
-                            - (span.abbrev_count as f32) * cfg.abbrev_penalty;
+                            - (span.abbrev_count as f32) * cfg.abbrev_penalty
+                            - span.penalty;
                         let word_uni = model
                             .unigram_logp
                             .get(word_id as usize)
@@ -1323,7 +1535,8 @@ fn run_beam_search(
                                     let acoustic_score = cfg.reading_weight * joined_rp
                                         + joined_domain
                                         - cfg.word_penalty
-                                        - (span.abbrev_count as f32) * cfg.abbrev_penalty;
+                                        - (span.abbrev_count as f32) * cfg.abbrev_penalty
+                                        - span.penalty;
                                     raw.push(RawHyp {
                                         lm_score,
                                         acoustic_score,
@@ -1348,7 +1561,7 @@ fn run_beam_search(
                         continue;
                     }
                     let word = oov_pool[oov_idx].as_str();
-                    let local_acoustic = -cfg.word_penalty;
+                    let local_acoustic = -cfg.word_penalty - span.penalty;
                     for prev in prev_hyps {
                         let lm_step = model.oov_transition_logp(prev.h2);
                         let bg_boost =
@@ -1457,17 +1670,23 @@ fn apply_staged_oov_for_dag(
     false
 }
 
+/// Single characters read as the first-syllable unit `kind`. `alt_penalty` is set for a fuzzy /
+/// typo syllable: its characters are penalized and never include protected function words.
 fn collect_single_char_entries_for_edge(
     model: &Model,
     ctx: &ContextState,
     kind: DagEdgeKind,
     cfg: &DecoderConfig,
+    alt_penalty: Option<f32>,
     out: &mut Vec<ScoredCandidate>,
 ) {
     let mut score_and_push = |entries: &[LexEntry], penalty: f32| {
         for entry in entries {
             let word = model.word_str(entry.word_id);
             if word.is_empty() {
+                continue;
+            }
+            if alt_penalty.is_some() && model.is_protected_function_word(entry.word_id) {
                 continue;
             }
             let uni = model
@@ -1480,7 +1699,10 @@ fn collect_single_char_entries_for_edge(
             } else {
                 uni
             };
-            let acoustic_score = cfg.reading_weight * entry.reading_logp - penalty;
+            let mut acoustic_score = cfg.reading_weight * entry.reading_logp - penalty;
+            if let Some(alt) = alt_penalty {
+                acoustic_score -= alt;
+            }
             out.push(ScoredCandidate {
                 text: word.to_owned(),
                 lm_score,
@@ -1533,7 +1755,7 @@ fn collect_single_char_entries_for_edge(
 fn decode_full_single_syllable_with_lex_words(
     model: &Model,
     reranker: Option<&Reranker>,
-    _dag: &PinyinDag,
+    dag: &PinyinDag,
     ctx: &ContextState,
     context_text: &str,
     eff_eos: f32,
@@ -1555,57 +1777,66 @@ fn decode_full_single_syllable_with_lex_words(
     let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(entries.len() + 8);
     let mut joined_buf = String::with_capacity(24);
 
-    for entry in entries {
-        let word = model.word_str(entry.word_id);
-        if word.is_empty() {
-            continue;
-        }
-        let mut best_lm = if !ctx.has_context {
-            model
-                .unigram_logp
-                .get(entry.word_id as usize)
-                .copied()
-                .unwrap_or(-20.0)
-        } else {
-            model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
-                + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
-        };
-        let mut best_ac = cfg.reading_weight * entry.reading_logp;
-        let mut best_total = best_lm + best_ac;
+    // Fuzzy / typo readings of the whole syllable, penalized after the exact reading.
+    let sources = std::iter::once((entries, pron, 0.0_f32, false)).chain(
+        whole_input_alt_sources(model, dag)
+            .into_iter()
+            .map(|(alt_entries, alt_pron, penalty)| (alt_entries, alt_pron, penalty, true)),
+    );
+    for (entries, pron, penalty, is_alt) in sources {
+        for entry in entries {
+            let word = model.word_str(entry.word_id);
+            if word.is_empty() || (is_alt && model.is_protected_function_word(entry.word_id)) {
+                continue;
+            }
+            let mut best_lm = if !ctx.has_context {
+                model
+                    .unigram_logp
+                    .get(entry.word_id as usize)
+                    .copied()
+                    .unwrap_or(-20.0)
+            } else {
+                model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
+                    + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
+            };
+            let mut best_ac = cfg.reading_weight * entry.reading_logp - penalty;
+            let mut best_total = best_lm + best_ac;
 
-        if ctx.has_context {
-            for tail in &ctx.tail_joins {
-                if tail.tail_chars + 1 > 6 {
-                    continue;
-                }
-                joined_buf.clear();
-                joined_buf.push_str(&tail.tail_text);
-                joined_buf.push_str(word);
-                if let Some(joined_id) = model.word_id(&joined_buf) {
-                    if let Some(joined_rp) =
-                        model.match_joined_reading(joined_id, tail.tail_chars, &pron)
-                    {
-                        let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
-                            - tail.tail_lm_score)
-                            + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
-                        let joined_ac = cfg.reading_weight * joined_rp;
-                        let joined_total = joined_lm + joined_ac;
-                        if joined_total > best_total {
-                            best_total = joined_total;
-                            best_lm = joined_lm;
-                            best_ac = joined_ac;
+            if ctx.has_context {
+                for tail in &ctx.tail_joins {
+                    if tail.tail_chars + 1 > 6 {
+                        continue;
+                    }
+                    joined_buf.clear();
+                    joined_buf.push_str(&tail.tail_text);
+                    joined_buf.push_str(word);
+                    if let Some(joined_id) = model.word_id(&joined_buf) {
+                        if let Some(joined_rp) =
+                            model.match_joined_reading(joined_id, tail.tail_chars, &pron)
+                        {
+                            let joined_lm =
+                                (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
+                                    - tail.tail_lm_score)
+                                    + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
+                            let joined_ac = cfg.reading_weight * joined_rp - penalty;
+                            let joined_total = joined_lm + joined_ac;
+                            if joined_total > best_total {
+                                best_total = joined_total;
+                                best_lm = joined_lm;
+                                best_ac = joined_ac;
+                            }
                         }
                     }
                 }
             }
+            scored.push(ScoredCandidate {
+                text: word.to_owned(),
+                lm_score: best_lm,
+                acoustic_score: best_ac,
+                user_score: 0.0,
+                has_oov: false,
+            });
         }
-        scored.push(ScoredCandidate {
-            text: word.to_owned(),
-            lm_score: best_lm,
-            acoustic_score: best_ac,
-            user_score: 0.0,
-            has_oov: false,
-        });
     }
 
     // Keep genuine multi-char lexicon / user OOV words covering 0..dag.len (e.g. `xian` -> `西安`),
@@ -1626,7 +1857,9 @@ fn decode_full_single_syllable_with_lex_words(
                     model.trigram_logp(ctx.h1, ctx.h2, wid)
                         + unit_eos * model.trigram_logp(ctx.h2, wid, EOS_ID)
                 };
-                let ac = cfg.reading_weight * sp.reading_logp + sp.domain_boost - cfg.word_penalty;
+                let ac = cfg.reading_weight * sp.reading_logp + sp.domain_boost
+                    - cfg.word_penalty
+                    - sp.penalty;
                 let bg_boost = if ctx.has_context {
                     active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word))
                 } else {
@@ -1647,7 +1880,7 @@ fn decode_full_single_syllable_with_lex_words(
                 } else {
                     model.oov_transition_logp(ctx.h2)
                 };
-                let ac = -cfg.word_penalty;
+                let ac = -cfg.word_penalty - sp.penalty;
                 let bg_boost = if ctx.has_context {
                     active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word))
                 } else {
@@ -1769,10 +2002,20 @@ fn split_span_into_syllables(
             return false;
         }
         let target = units[idx];
-        for edge in &dag.edges_from[pos] {
-            if edge.end <= span_end && edge.kind == target {
-                acc.push((pos, edge.end));
-                if dfs_match(dag, edge.end, span_end, units, idx + 1, acc) {
+        let alt_ends = dag
+            .alts_from(pos)
+            .iter()
+            .filter(|alt| DagEdgeKind::Exact(alt.syl) == target)
+            .map(|alt| alt.end);
+        let ends = dag.edges_from[pos]
+            .iter()
+            .filter(|edge| edge.kind == target)
+            .map(|edge| edge.end)
+            .chain(alt_ends);
+        for end in ends {
+            if end <= span_end {
+                acc.push((pos, end));
+                if dfs_match(dag, end, span_end, units, idx + 1, acc) {
                     return true;
                 }
                 acc.pop();
@@ -1917,7 +2160,13 @@ fn try_decode_single_unit(
         }
         DagEdgeKind::Abbrev2(_) => return None,
     };
-    if entries.is_empty() {
+    // Fuzzy / typo readings of the whole syllable, penalized after the exact reading.
+    let alt_sources = if matches!(edges[0].kind, DagEdgeKind::Exact(_)) {
+        whole_input_alt_sources(model, dag)
+    } else {
+        Vec::new()
+    };
+    if entries.is_empty() && alt_sources.iter().all(|s| s.0.is_empty()) {
         return Some(DecodeOutcome::default());
     }
 
@@ -1951,68 +2200,75 @@ fn try_decode_single_unit(
 
     let mut joined_buf = String::with_capacity(24);
     let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let word = model.word_str(entry.word_id);
-        if word.is_empty() {
-            continue;
-        }
-        let abbrev_prior = if abbrev_prior_weight > 0.0 {
-            abbrev_prior_weight
-                * model
+    let sources = std::iter::once((entries, pron, 0.0_f32, false)).chain(
+        alt_sources
+            .into_iter()
+            .map(|(alt_entries, alt_pron, penalty)| (alt_entries, alt_pron, penalty, true)),
+    );
+    for (entries, pron, penalty, is_alt) in sources {
+        for entry in entries {
+            let word = model.word_str(entry.word_id);
+            if word.is_empty() || (is_alt && model.is_protected_function_word(entry.word_id)) {
+                continue;
+            }
+            let abbrev_prior = if abbrev_prior_weight > 0.0 {
+                abbrev_prior_weight
+                    * model
+                        .unigram_logp
+                        .get(entry.word_id as usize)
+                        .copied()
+                        .unwrap_or(-20.0)
+            } else {
+                0.0
+            };
+            let mut best_lm = if nocontext_single_unit {
+                model
                     .unigram_logp
                     .get(entry.word_id as usize)
                     .copied()
                     .unwrap_or(-20.0)
-        } else {
-            0.0
-        };
-        let mut best_lm = if nocontext_single_unit {
-            model
-                .unigram_logp
-                .get(entry.word_id as usize)
-                .copied()
-                .unwrap_or(-20.0)
-        } else {
-            model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
-                + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
-        };
-        let mut best_ac = cfg.reading_weight * entry.reading_logp + abbrev_prior;
-        let mut best_total = best_lm + best_ac;
+            } else {
+                model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
+                    + unit_eos * model.trigram_logp(ctx.h2, entry.word_id, EOS_ID)
+            };
+            let mut best_ac = cfg.reading_weight * entry.reading_logp + abbrev_prior - penalty;
+            let mut best_total = best_lm + best_ac;
 
-        if !nocontext_single_unit {
-            for tail in &ctx.tail_joins {
-                if tail.tail_chars + 1 > 6 {
-                    continue;
-                }
-                joined_buf.clear();
-                joined_buf.push_str(&tail.tail_text);
-                joined_buf.push_str(word);
-                if let Some(joined_id) = model.word_id(&joined_buf) {
-                    if let Some(joined_rp) =
-                        model.match_joined_reading(joined_id, tail.tail_chars, &pron)
-                    {
-                        let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
-                            - tail.tail_lm_score)
-                            + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
-                        let joined_ac =
-                            cfg.reading_weight * joined_rp + abbrev_prior - join_penalty;
-                        let joined_total = joined_lm + joined_ac;
-                        if joined_total > best_total {
-                            best_total = joined_total;
-                            best_lm = joined_lm;
-                            best_ac = joined_ac;
+            if !nocontext_single_unit {
+                for tail in &ctx.tail_joins {
+                    if tail.tail_chars + 1 > 6 {
+                        continue;
+                    }
+                    joined_buf.clear();
+                    joined_buf.push_str(&tail.tail_text);
+                    joined_buf.push_str(word);
+                    if let Some(joined_id) = model.word_id(&joined_buf) {
+                        if let Some(joined_rp) =
+                            model.match_joined_reading(joined_id, tail.tail_chars, &pron)
+                        {
+                            let joined_lm = (model.trigram_logp(tail.pre_h1, tail.pre_h2, joined_id)
+                                - tail.tail_lm_score)
+                                + unit_eos * model.trigram_logp(tail.pre_h2, joined_id, EOS_ID);
+                            let joined_ac =
+                                cfg.reading_weight * joined_rp + abbrev_prior - join_penalty - penalty;
+                            let joined_total = joined_lm + joined_ac;
+                            if joined_total > best_total {
+                                best_total = joined_total;
+                                best_lm = joined_lm;
+                                best_ac = joined_ac;
+                            }
                         }
                     }
                 }
             }
+            scored.push(ScoredCandidate {
+                text: word.to_owned(),
+                lm_score: best_lm,
+                acoustic_score: best_ac,
+                user_score: 0.0,
+                has_oov: false,
+            });
         }
-        scored.push(ScoredCandidate {
-            text: word.to_owned(),
-            lm_score: best_lm,
-            acoustic_score: best_ac,
-            user_score: 0.0,
-            has_oov: false,
-        });
     }
     let rr = if nocontext_single_unit { None } else { reranker };
     Some(finalize_candidates(
@@ -2134,6 +2390,68 @@ fn collect_spans(
     let mut oov_pool: Vec<String> = Vec::new();
     let mut mixed_buf: Vec<LexEntry> = Vec::with_capacity(cfg.max_span_word);
 
+    /// Pushes the lexicon words (and learned user words) read exactly as `syls`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_exact_words(
+        model: &Model,
+        user: Option<&UserMemory>,
+        cfg: &DecoderConfig,
+        start: usize,
+        end: usize,
+        syls: [u16; 6],
+        len: usize,
+        alt: bool,
+        penalty: f32,
+        spans_to: &mut [Vec<SpanEdge>],
+        oov_pool: &mut Vec<String>,
+    ) {
+        let Some(key) = pack_exact(&syls[..len]) else {
+            return;
+        };
+        let entries = model.exact.lookup(key);
+        let user_matches = user
+            .map(|u| u.active_entries_for_key(key))
+            .unwrap_or_default();
+        let pron = SpanPron::Exact {
+            len: len as u8,
+            syls,
+        };
+        push_spans(
+            model,
+            entries,
+            &user_matches,
+            cfg.max_span_word,
+            start,
+            end,
+            0,
+            pron,
+            cfg.cs_ai_boost,
+            alt,
+            penalty,
+            &mut spans_to[end],
+        );
+        for m in &user_matches {
+            if m.is_oov && m.boost > 0.0 {
+                let idx = oov_pool.len();
+                oov_pool.push(m.word.clone());
+                spans_to[end].push(SpanEdge {
+                    start,
+                    word: SpanWord::UserOov(idx),
+                    reading_logp: 0.0,
+                    abbrev_count: 0,
+                    pron,
+                    user_boost: m.boost,
+                    domain_boost: 0.0,
+                    penalty,
+                });
+            }
+        }
+    }
+
+    /// Extends the unit sequence `units[..len]` (spanning `start..pos`) by every edge from `pos`.
+    /// `alt_count` / `penalty` count the fuzzy / typo syllables in it: such sequences only form
+    /// exact-syllable words or an exact prefix plus one trailing initial, and only grow while a
+    /// lexicon reading still starts with them.
     #[allow(clippy::too_many_arguments)]
     fn dfs(
         model: &Model,
@@ -2147,6 +2465,9 @@ fn collect_spans(
         abbrev_count: u8,
         has_abbrev2: bool,
         crossed_explicit_sep: bool,
+        alt_count: u8,
+        alt_sum: f32,
+        alt_max: f32,
         mixed_buf: &mut Vec<LexEntry>,
         spans_to: &mut Vec<Vec<SpanEdge>>,
         oov_pool: &mut Vec<String>,
@@ -2161,6 +2482,8 @@ fn collect_spans(
                     .get(pos)
                     .copied()
                     .unwrap_or(false));
+        let has_alt = alt_count > 0;
+        let penalty = repeated_alt_penalty(alt_sum, alt_max);
         for edge in &dag.edges_from[pos] {
             let is_single_abbrev = matches!(edge.kind, DagEdgeKind::Abbrev(_));
             if len >= MAX_MIXED_LEN
@@ -2195,6 +2518,8 @@ fn collect_spans(
                                 0,
                                 SpanPron::Exact { len: 1, syls: one },
                                 cfg.cs_ai_boost,
+                                false,
+                                penalty,
                                 &mut spans_to[edge.end],
                             );
                         }
@@ -2216,6 +2541,8 @@ fn collect_spans(
                                 letters: one,
                             },
                             cfg.cs_ai_boost,
+                            false,
+                            penalty,
                             &mut spans_to[edge.end],
                         );
                     }
@@ -2234,6 +2561,9 @@ fn collect_spans(
                     next_abbrev,
                     next_has_abbrev2,
                     next_crossed,
+                    alt_count,
+                    alt_sum,
+                    alt_max,
                     mixed_buf,
                     spans_to,
                     oov_pool,
@@ -2248,44 +2578,13 @@ fn collect_spans(
                         syls[i] = s;
                     }
                 }
-                if let Some(key) = pack_exact(&syls[..next_len]) {
-                    let entries = model.exact.lookup(key);
-                    let user_matches = user
-                        .map(|u| u.active_entries_for_key(key))
-                        .unwrap_or_default();
-                    let pron = SpanPron::Exact {
-                        len: next_len as u8,
-                        syls,
-                    };
-                    push_spans(
-                        model,
-                        entries,
-                        &user_matches,
-                        cfg.max_span_word,
-                        start,
-                        edge.end,
-                        0,
-                        pron,
-                        cfg.cs_ai_boost,
-                        &mut spans_to[edge.end],
-                    );
-                    for m in &user_matches {
-                        if m.is_oov && m.boost > 0.0 {
-                            let idx = oov_pool.len();
-                            oov_pool.push(m.word.clone());
-                            spans_to[edge.end].push(SpanEdge {
-                                start,
-                                word: SpanWord::UserOov(idx),
-                                reading_logp: 0.0,
-                                abbrev_count: 0,
-                                pron,
-                                user_boost: m.boost,
-                                domain_boost: 0.0,
-                            });
-                        }
-                    }
-                }
-                if next_len < MAX_EXACT_LEN {
+                push_exact_words(
+                    model, user, cfg, start, edge.end, syls, next_len, has_alt, penalty, spans_to,
+                    oov_pool,
+                );
+                if next_len < MAX_EXACT_LEN
+                    && (!has_alt || model.has_exact_continuation(&syls[..next_len]))
+                {
                     dfs(
                         model,
                         dag,
@@ -2298,6 +2597,9 @@ fn collect_spans(
                         next_abbrev,
                         next_has_abbrev2,
                         next_crossed,
+                        alt_count,
+                        alt_sum,
+                        alt_max,
                         mixed_buf,
                         spans_to,
                         oov_pool,
@@ -2325,6 +2627,8 @@ fn collect_spans(
                             letters,
                         },
                         cfg.cs_ai_boost,
+                        false,
+                        penalty,
                         &mut spans_to[edge.end],
                     );
                 }
@@ -2341,6 +2645,9 @@ fn collect_spans(
                         next_abbrev,
                         next_has_abbrev2,
                         next_crossed,
+                        alt_count,
+                        alt_sum,
+                        alt_max,
                         mixed_buf,
                         spans_to,
                         oov_pool,
@@ -2370,11 +2677,13 @@ fn collect_spans(
                                 last_letter: letter,
                             },
                             cfg.cs_ai_boost,
+                            has_alt,
+                            penalty,
                             &mut spans_to[edge.end],
                         );
                     }
                 }
-                if next_len < MAX_MIXED_LEN {
+                if next_len < MAX_MIXED_LEN && !has_alt {
                     dfs(
                         model,
                         dag,
@@ -2387,12 +2696,15 @@ fn collect_spans(
                         next_abbrev,
                         next_has_abbrev2,
                         next_crossed,
+                        alt_count,
+                        alt_sum,
+                        alt_max,
                         mixed_buf,
                         spans_to,
                         oov_pool,
                     );
                 }
-            } else if next_len <= MAX_MIXED_LEN {
+            } else if next_len <= MAX_MIXED_LEN && !has_alt {
                 model.lookup_mixed(&next_units[..next_len], cfg.max_span_word, mixed_buf);
                 push_spans(
                     model,
@@ -2407,6 +2719,8 @@ fn collect_spans(
                         units: next_units,
                     },
                     cfg.cs_ai_boost,
+                    false,
+                    penalty,
                     &mut spans_to[edge.end],
                 );
                 if next_len < MAX_MIXED_LEN {
@@ -2422,11 +2736,86 @@ fn collect_spans(
                         next_abbrev,
                         next_has_abbrev2,
                         next_crossed,
+                        alt_count,
+                        alt_sum,
+                        alt_max,
                         mixed_buf,
                         spans_to,
                         oov_pool,
                     );
                 }
+            }
+        }
+
+        // Fuzzy / typo syllables only extend all-exact sequences.
+        if abbrev_count > 0 || len >= MAX_EXACT_LEN {
+            return;
+        }
+        for alt in dag.alts_from(pos) {
+            let next_len = len + 1;
+            let mut next_units = units;
+            next_units[len] = DagEdgeKind::Exact(alt.syl);
+            let next_sum = alt_sum + alt.penalty;
+            let next_max = alt_max.max(alt.penalty);
+            let next_penalty = repeated_alt_penalty(next_sum, next_max);
+            let mut syls = [0; 6];
+            for (i, u) in next_units[..next_len].iter().enumerate() {
+                if let DagEdgeKind::Exact(s) = *u {
+                    syls[i] = s;
+                }
+            }
+            if next_len == 1 {
+                if let Some(key) = pack_exact(&[alt.syl]) {
+                    push_spans(
+                        model,
+                        model.exact.lookup(key),
+                        &[],
+                        ALT_SPAN_CHAR_KEEP,
+                        start,
+                        alt.end,
+                        0,
+                        SpanPron::Exact { len: 1, syls },
+                        cfg.cs_ai_boost,
+                        true,
+                        single_char_alt_penalty(alt),
+                        &mut spans_to[alt.end],
+                    );
+                }
+            } else {
+                push_exact_words(
+                    model,
+                    user,
+                    cfg,
+                    start,
+                    alt.end,
+                    syls,
+                    next_len,
+                    true,
+                    next_penalty,
+                    spans_to,
+                    oov_pool,
+                );
+            }
+            if next_len < MAX_EXACT_LEN && model.has_exact_continuation(&syls[..next_len]) {
+                dfs(
+                    model,
+                    dag,
+                    user,
+                    cfg,
+                    start,
+                    alt.end,
+                    next_len,
+                    next_units,
+                    0,
+                    false,
+                    next_crossed,
+                    alt_count + 1,
+                    next_sum,
+                    next_max,
+                    mixed_buf,
+                    spans_to,
+                    oov_pool,
+                );
             }
         }
     }
@@ -2445,6 +2834,9 @@ fn collect_spans(
             0,
             false,
             false,
+            0,
+            0.0,
+            0.0,
             &mut mixed_buf,
             &mut spans_to,
             &mut oov_pool,
@@ -2453,6 +2845,9 @@ fn collect_spans(
     (spans_to, oov_pool)
 }
 
+/// Pushes up to `max_keep` of `entries` (plus protected function words and user / domain boosted
+/// words beyond that) as spans. `alt` marks fuzzy / typo spans: they never offer protected
+/// function words, so an alternative reading cannot take a function-word slot.
 #[allow(clippy::too_many_arguments)]
 fn push_spans(
     model: &Model,
@@ -2464,6 +2859,8 @@ fn push_spans(
     abbrev_count: u8,
     pron: SpanPron,
     cs_ai_boost_enabled: bool,
+    alt: bool,
+    penalty: f32,
     out: &mut Vec<SpanEdge>,
 ) {
     if entries.is_empty() {
@@ -2486,6 +2883,9 @@ fn push_spans(
     };
     let head = max_keep.min(entries.len());
     for e in &entries[..head] {
+        if alt && model.is_protected_function_word(e.word_id) {
+            continue;
+        }
         out.push(SpanEdge {
             start,
             word: SpanWord::Model(e.word_id),
@@ -2494,15 +2894,19 @@ fn push_spans(
             pron,
             user_boost: boost_for(e.word_id),
             domain_boost: domain_for(e.word_id),
+            penalty,
         });
     }
-    let check_fn = end - start <= 6;
+    let check_fn = end - start <= 6 && !alt;
     if check_fn || !user_matches.is_empty() || (cs_ai_boost_enabled && abbrev_count == 0) {
         for e in &entries[head..] {
             let user_boost = boost_for(e.word_id);
             let domain_boost = domain_for(e.word_id);
             let is_prot_fn = check_fn && model.is_protected_function_word(e.word_id);
             if user_boost > 0.0 || is_prot_fn || domain_boost > 0.0 {
+                if alt && model.is_protected_function_word(e.word_id) {
+                    continue;
+                }
                 out.push(SpanEdge {
                     start,
                     word: SpanWord::Model(e.word_id),
@@ -2511,12 +2915,12 @@ fn push_spans(
                     pron,
                     user_boost,
                     domain_boost,
+                    penalty,
                 });
             }
         }
     }
 }
-
 fn prune_beam(
     model: &Model,
     oov_pool: &[String],

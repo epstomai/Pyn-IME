@@ -39,6 +39,47 @@ pub enum HighlightStyle {
     Inverted,
 }
 
+/// Which Shift key toggles Chinese/English when tapped alone (only when `shift_toggle` is on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftToggleKey {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+/// Fuzzy-pinyin rules offered by the settings UIs: `(id, label)`. The ids are the stable
+/// config/wire values and are exactly the ids accepted by `ime_core::pinyin::FuzzyRules::from_ids`.
+pub const FUZZY_RULES: &[(&str, &str)] = &[
+    ("z_zh", "z = zh"),
+    ("c_ch", "c = ch"),
+    ("s_sh", "s = sh"),
+    ("n_l", "n = l"),
+    ("f_h", "f = h"),
+    ("r_l", "r = l"),
+    ("an_ang", "an = ang"),
+    ("en_eng", "en = eng"),
+    ("in_ing", "in = ing"),
+    ("ian_iang", "ian = iang"),
+    ("uan_uang", "uan = uang"),
+];
+
+/// File names inside [`data_dir`].
+pub const CONFIG_FILE: &str = "config.json";
+pub const USER_DICT_FILE: &str = "user_dict.tsv";
+pub const SERVER_LOG_FILE: &str = "server.log";
+/// User phrases in Rime `custom_phrase.txt` format (`text<TAB>code[<TAB>weight]`).
+pub const CUSTOM_PHRASES_FILE: &str = "custom_phrases.txt";
+
+/// Per-user data directory: `%LOCALAPPDATA%\Pyn`, or the current directory when unset.
+pub fn data_dir() -> PathBuf {
+    match std::env::var("LOCALAPPDATA") {
+        Ok(local_app_data) if !local_app_data.is_empty() => PathBuf::from(local_app_data).join("Pyn"),
+        _ => PathBuf::new(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImeConfig {
@@ -61,6 +102,25 @@ pub struct ImeConfig {
     pub learning_enabled: bool,
     pub cs_ai_boost: bool,
     pub auto_check_updates: bool,
+    /// Keep ranking with learned words but stop recording new ones (tray "暂停学习").
+    /// `learning_enabled = false` still switches learned words off entirely.
+    pub learning_paused: bool,
+    /// Enabled fuzzy-pinyin rule ids from [`FUZZY_RULES`]; empty = exact pinyin only.
+    pub fuzzy_rules: Vec<String>,
+    /// Correct common pinyin typos (adjacent keys, swapped letters). Off by default.
+    pub typo_correction: bool,
+    /// Built-in quick candidates: `rq` / `sj` / `xq` (date, time, weekday) and `v` + digits
+    /// (Chinese numerals).
+    pub quick_input: bool,
+    /// Candidates from the user's [`CUSTOM_PHRASES_FILE`].
+    pub custom_phrases: bool,
+    /// Which Shift key toggles Chinese/English (only when `shift_toggle` is on).
+    pub shift_toggle_key: ShiftToggleKey,
+    /// While composing, `;` and `'` select the 2nd and 3rd candidates (`'` then no longer
+    /// separates syllables).
+    pub semicolon_quote_select: bool,
+    /// While composing, `,` and `.` page the candidates instead of committing punctuation.
+    pub comma_period_paging: bool,
 }
 
 impl Default for ImeConfig {
@@ -84,6 +144,14 @@ impl Default for ImeConfig {
             learning_enabled: true,
             cs_ai_boost: false,
             auto_check_updates: true,
+            learning_paused: false,
+            fuzzy_rules: Vec::new(),
+            typo_correction: false,
+            quick_input: true,
+            custom_phrases: true,
+            shift_toggle_key: ShiftToggleKey::Both,
+            semicolon_quote_select: false,
+            comma_period_paging: false,
         }
     }
 }
@@ -103,6 +171,15 @@ impl ImeConfig {
         self.accent_color = parse_hex_color(&self.accent_color)
             .map(format_hex_color)
             .unwrap_or_default();
+        let mut fuzzy: Vec<String> = self
+            .fuzzy_rules
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| FUZZY_RULES.iter().any(|(known, _)| known == id))
+            .collect();
+        fuzzy.sort();
+        fuzzy.dedup();
+        self.fuzzy_rules = fuzzy;
         self
     }
 
@@ -112,14 +189,7 @@ impl ImeConfig {
     }
 
     pub fn default_config_path() -> PathBuf {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            if !local_app_data.is_empty() {
-                return PathBuf::from(local_app_data)
-                    .join("Pyn")
-                    .join("config.json");
-            }
-        }
-        PathBuf::from("config.json")
+        data_dir().join(CONFIG_FILE)
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -337,8 +407,10 @@ mod tests {
         assert_eq!(parse_hex_color("#GG0000"), None);
         assert_eq!(parse_hex_color(""), None);
 
-        let mut cfg = ImeConfig::default();
-        cfg.accent_color = " 2563eb ".into();
+        let mut cfg = ImeConfig {
+            accent_color: " 2563eb ".into(),
+            ..ImeConfig::default()
+        };
         assert_eq!(cfg.clone().normalized().accent_color, "#2563EB");
         cfg.accent_color = "blue".into();
         assert_eq!(cfg.normalized().accent_color, "");

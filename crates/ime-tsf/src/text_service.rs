@@ -1,21 +1,23 @@
 //! Core Windows TSF COM Text Input Processor (`ITfTextInputProcessorEx` & sinks).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use ime_ipc::config::ImeConfig;
-use ime_ipc::pipe::{spawn_server_detached, NamedPipeClient};
-use ime_ipc::protocol::{IpcRequest, IpcResponse, DEFAULT_PIPE_NAME};
-use ime_ipc::session::{InputMode, KeyAction, KeyEvent, KeyModifiers, SessionController};
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, RECT};
+use ime_ipc::protocol::{IpcRequest, IpcResponse, ERR_MODEL_LOADING};
+use ime_ipc::session::{
+    InputMode, KeyAction, KeyEvent, KeyModifiers, SessionController, ShiftSide,
+};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DIVIDE, VK_DOWN,
-    VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    GetKeyState, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
+    VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MBUTTON, VK_MENU,
     VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3,
     VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
@@ -39,16 +41,21 @@ use windows::Win32::UI::TextServices::{
 };
 use windows_core::{implement, BOOL, ComObject, Error, GUID, IUnknownImpl, Interface, Ref, Result};
 
-use crate::candidate_ui::{CandidateViewState, CandidateWindow};
-use crate::debug_log::{is_enabled, tsf_log};
+use crate::candidate_ui::{
+    CandidateEvent, CandidateEventHandler, CandidateViewState, CandidateWindow,
+};
+use crate::debug_log::{catch_panic, is_enabled, tsf_log};
 use crate::display_attr::{EnumDisplayAttributeInfo, InputDisplayAttributeInfo};
 use crate::edit_session::{
-    CancelCompositionSession, CommitCompositionSession, ReadContextAndCaretSession,
+    CancelCompositionSession, CommitCompositionSession, ContextRead, ReadContextAndCaretSession,
     RefreshCaretSession, UpdateCompositionSession,
 };
-use crate::globals::{dll_add_ref, dll_module_path, dll_release, next_session_id};
+use crate::globals::{dll_add_ref, dll_release, next_session_id};
 use crate::guids::active_guids;
-use crate::lang_bar::LangBarModeButton;
+use crate::lang_bar::{LangBarCommand, LangBarModeButton, LangBarState};
+use crate::server_link::{
+    launch_settings, LinkStatus, ServerLink, ACTION_TIMEOUT, KEY_TIMEOUT,
+};
 
 const PRESERVED_KEY_SHIFT: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
     uVKey: VK_SHIFT.0 as u32,
@@ -69,6 +76,24 @@ const PRESERVED_KEY_FORCE_PUNCT: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
 enum PunctHotkey {
     Toggle,
     ForceChinese,
+}
+
+/// Backspace may un-learn the last commit only this soon after it.
+const UNDO_WINDOW: Duration = Duration::from_secs(5);
+/// A Shift held longer than this is no tap: its release does not toggle Chinese/English.
+const SHIFT_TAP_MAX_HOLD: Duration = Duration::from_millis(500);
+/// UTF-16 units `ReadContextAndCaretSession` reads before the caret.
+const CONTEXT_READ_UNITS: usize = 32;
+/// Longest the host's UI thread waits for the server on a tray menu action.
+const MENU_IPC_BUDGET: Duration = Duration::from_millis(900);
+
+/// Recorded at a learned commit: Backspace un-learns it only while these still hold (B8).
+struct UndoGuard {
+    at: Instant,
+    /// The committed text, which must still end right before the caret.
+    text: String,
+    /// `mouse_press_mark` at the commit: a click since then cancels the undo.
+    mouse: u8,
 }
 
 fn request_edit_session_failed(res: &Result<windows_core::HRESULT>) -> bool {
@@ -127,6 +152,8 @@ struct TextServiceState {
     thread_mgr_cookie: u32,
     conv_comp_cookie: u32,
     syncing_compartment: bool,
+    /// We are writing OPENCLOSE ourselves: its OnChange is ours to ignore.
+    writing_openclose: bool,
     composition: Rc<RefCell<Option<ITfComposition>>>,
     display_attr_atom: u32,
     config: ImeConfig,
@@ -135,9 +162,24 @@ struct TextServiceState {
     session: SessionController,
     last_test_key: Option<(usize, KeyEvent, KeyModifiers)>,
     last_preserved_punct: Option<(PunctHotkey, Instant)>,
-    pipe: Option<NamedPipeClient>,
-    last_spawn_attempt: Option<Instant>,
+    /// Connection to ime-server: bounded requests, background start, reconnect backoff.
+    link: ServerLink,
     last_context_text: String,
+    undo_guard: Option<UndoGuard>,
+    /// A Backspace emptied the composition: its auto-repeats are swallowed until the key is
+    /// released, so holding Backspace never runs on into the text before the composition.
+    swallow_backspace_repeat: bool,
+    /// `mouse_press_mark` when Shift went down: a click during the hold cancels the tap.
+    shift_mouse_mark: Option<u8>,
+    /// `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` sink cookie.
+    openclose_cookie: u32,
+    /// Weak route from the candidate window back to the text service.
+    ui_events: Option<CandidateEventHandler>,
+    /// State last shown by the tray button.
+    last_lang_bar: Option<LangBarState>,
+    /// The focused field declares a password / PIN / private input scope: its text is neither sent
+    /// as context nor learned. Refreshed on every composition update, cleared on focus change.
+    private_input: bool,
     candidate_wnd: Option<CandidateWindow>,
     last_caret_rect: Option<RECT>,
     /// Context currently observed through `ITfTextLayoutSink` and its advise cookie.
@@ -157,9 +199,15 @@ fn unadvise_layout_sink(sink: Option<(ITfContext, u32)>) {
 
 impl TextServiceState {
     fn new() -> Self {
-        let config = ImeConfig::load_from(&ImeConfig::default_config_path());
+        // Tests neither read nor depend on the user's settings.
+        let config = if cfg!(test) {
+            ImeConfig::default()
+        } else {
+            ImeConfig::load_from(&ImeConfig::default_config_path())
+        };
         let mut session = SessionController::new();
         session.apply_config(&config, None);
+        session.set_shift_tap_max_hold(Some(SHIFT_TAP_MAX_HOLD));
         Self {
             tid: 0,
             session_id: next_session_id(),
@@ -167,6 +215,7 @@ impl TextServiceState {
             thread_mgr_cookie: TF_INVALID_COOKIE,
             conv_comp_cookie: TF_INVALID_COOKIE,
             syncing_compartment: false,
+            writing_openclose: false,
             composition: Rc::new(RefCell::new(None)),
             display_attr_atom: 0,
             config,
@@ -175,9 +224,15 @@ impl TextServiceState {
             session,
             last_test_key: None,
             last_preserved_punct: None,
-            pipe: None,
-            last_spawn_attempt: None,
+            link: ServerLink::new(),
             last_context_text: String::new(),
+            undo_guard: None,
+            swallow_backspace_repeat: false,
+            shift_mouse_mark: None,
+            openclose_cookie: TF_INVALID_COOKIE,
+            ui_events: None,
+            last_lang_bar: None,
+            private_input: false,
             candidate_wnd: None,
             last_caret_rect: None,
             layout_sink: None,
@@ -189,6 +244,7 @@ impl TextServiceState {
         if self.candidate_wnd.is_none() {
             if let Ok(mut wnd) = CandidateWindow::new() {
                 wnd.set_config(self.config.clone());
+                wnd.set_event_handler(self.ui_events.clone());
                 self.candidate_wnd = Some(wnd);
             }
         }
@@ -205,6 +261,39 @@ impl TextServiceState {
         if let Some(ref mut wnd) = self.candidate_wnd {
             wnd.set_config(cfg);
         }
+        // Page size, layout or font may have changed: the pages shown and the session's must
+        // agree before the next digit key or click.
+        if self.session.is_composing() {
+            self.render_candidates();
+        }
+    }
+
+    /// Flips `learning_paused` in the server's settings (tray menu); the message for the user.
+    fn flip_learning_pause(&mut self) -> &'static str {
+        let current = self.link.request(&IpcRequest::GetConfig, KEY_TIMEOUT);
+        let Some(IpcResponse::Config { mut config, .. }) = current else {
+            return "服务未连接，没能切换学习";
+        };
+        config.learning_paused = !config.learning_paused;
+        let done = if config.learning_paused {
+            "已暂停学习"
+        } else {
+            "已恢复学习"
+        };
+        let saved = self
+            .link
+            .request(&IpcRequest::SetConfig { config }, ACTION_TIMEOUT);
+        match saved {
+            Some(IpcResponse::Config { config, revision }) => {
+                self.apply_new_config(config, revision);
+                done
+            }
+            Some(IpcResponse::Ack { ok: true }) => {
+                self.sync_config_from_server(true);
+                done
+            }
+            _ => "没能保存设置",
+        }
     }
 
     fn sync_config_from_server(&mut self, force: bool) -> bool {
@@ -215,9 +304,14 @@ impl TextServiceState {
                 }
             }
         }
+        // Only from a server that answers, and briefly: this runs on the host's UI thread (focus
+        // changes, the tray menu).
+        if self.link.status() != LinkStatus::Connected {
+            return false;
+        }
         self.last_config_poll = Some(Instant::now());
         if let Some(IpcResponse::Config { config, revision }) =
-            self.send_ipc(&IpcRequest::GetConfig)
+            self.link.request(&IpcRequest::GetConfig, KEY_TIMEOUT)
         {
             if revision != self.config_revision || config != self.config {
                 self.apply_new_config(config, revision);
@@ -247,56 +341,18 @@ impl TextServiceState {
         }
     }
 
-    fn ensure_pipe(&mut self) -> Option<&mut NamedPipeClient> {
-        if self.pipe.is_some() {
-            return self.pipe.as_mut();
-        }
-        if let Ok(client) = NamedPipeClient::connect(DEFAULT_PIPE_NAME, 50) {
-            self.pipe = Some(client);
-            return self.pipe.as_mut();
-        }
-
-        let should_spawn = match self.last_spawn_attempt {
-            None => true,
-            Some(t) => t.elapsed() >= Duration::from_secs(5),
-        };
-        if !should_spawn {
-            return None;
-        }
-        self.last_spawn_attempt = Some(Instant::now());
-
-        if let Some(dll_path) = dll_module_path() {
-            if let Some(dir) = dll_path.parent() {
-                let server_exe = dir.join("ime-server.exe");
-                if server_exe.exists() && spawn_server_detached(&server_exe).is_ok() {
-                    for _ in 0..60 {
-                        std::thread::sleep(Duration::from_millis(25));
-                        if let Ok(client) = NamedPipeClient::connect(DEFAULT_PIPE_NAME, 50) {
-                            self.pipe = Some(client);
-                            return self.pipe.as_mut();
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
+    /// Sends `req` with the time budget of its kind (see `server_link`).
     fn send_ipc(&mut self, req: &IpcRequest) -> Option<IpcResponse> {
-        if let Some(client) = self.ensure_pipe() {
-            if let Ok(resp) = client.request(req) {
-                return Some(resp);
-            }
-        }
-        // Reconnect (or auto-spawn) once if existing pipe broke (e.g. server restarted/exited).
-        self.pipe = None;
-        if let Some(client) = self.ensure_pipe() {
-            if let Ok(resp) = client.request(req) {
-                return Some(resp);
-            }
-        }
-        self.pipe = None;
-        None
+        let timeout = match req {
+            IpcRequest::Ping
+            | IpcRequest::Convert { .. }
+            | IpcRequest::SuggestEnglish { .. }
+            | IpcRequest::Commit { .. }
+            | IpcRequest::Undo { .. }
+            | IpcRequest::ResetSession { .. } => KEY_TIMEOUT,
+            _ => ACTION_TIMEOUT,
+        };
+        self.link.request(req, timeout)
     }
 
     fn render_candidates(&mut self) {
@@ -314,6 +370,16 @@ impl TextServiceState {
             "中."
         }
         .to_owned();
+        let caret = self.last_caret_rect;
+        let page_size = self.session.page_size();
+        let _ = self.ensure_candidate_window();
+        // Pages hold what fits on the caret's monitor: every candidate shown can be picked and
+        // nothing that can be picked is hidden.
+        let starts = match self.candidate_wnd.as_mut() {
+            Some(wnd) => wnd.paginate(self.session.all_candidates(), page_size, caret),
+            None => None,
+        };
+        self.session.set_page_starts(starts);
         let (page_idx, total_pages, slice, selected_in_page) = self.session.current_page();
         let page_text = if self.session.is_single_char_mode() {
             format!("字 {}/{}", page_idx + 1, total_pages.max(1))
@@ -329,11 +395,33 @@ impl TextServiceState {
             candidates: slice.to_vec(),
             selected_in_page,
             is_toast: false,
+            status_note: self.link.candidate_note().to_owned(),
         };
-        let caret = self.last_caret_rect;
-        if let Some(wnd) = self.ensure_candidate_window() {
+        if let Some(wnd) = self.candidate_wnd.as_mut() {
             wnd.update_and_show(view, caret);
         }
+    }
+
+    fn lang_bar_state(&self, open: bool) -> LangBarState {
+        LangBarState {
+            mode: self.session.mode(),
+            chinese_punct: self.session.chinese_punct(),
+            force_chinese_punct: self.session.force_chinese_punct(),
+            open,
+            service: self.link.tooltip_text(),
+            online: self.link.status() != LinkStatus::Offline,
+            learning_paused: self.config.learning_paused,
+            can_restart: self.link.may_start_server(),
+            can_open_settings: !self.link.host_sandboxed(),
+            shift_opens: self.config.shift_toggle,
+        }
+    }
+
+    /// Drops the per-field key state that must not outlive a focus change.
+    fn clear_transient_key_state(&mut self) {
+        self.undo_guard = None;
+        self.swallow_backspace_repeat = false;
+        self.shift_mouse_mark = None;
     }
 }
 
@@ -361,9 +449,10 @@ impl TextService {
     fn deactivate_internal(&self) {
         let layout_sink = self.inner.borrow_mut().layout_sink.take();
         unadvise_layout_sink(layout_sink);
-        let (tm_opt, tid, tm_cookie, comp_cookie, lang_bar_btn, session_id) = {
+        let (tm_opt, tid, tm_cookie, comp_cookie, oc_cookie, lang_bar_btn, session_id) = {
             let mut st = self.inner.borrow_mut();
             st.session.on_focus_change();
+            st.clear_transient_key_state();
             st.last_test_key = None;
             st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
@@ -374,10 +463,13 @@ impl TextService {
                 st.tid,
                 std::mem::replace(&mut st.thread_mgr_cookie, TF_INVALID_COOKIE),
                 std::mem::replace(&mut st.conv_comp_cookie, TF_INVALID_COOKIE),
+                std::mem::replace(&mut st.openclose_cookie, TF_INVALID_COOKIE),
                 st.lang_bar_btn.take(),
                 st.session_id,
             );
-            st.pipe = None;
+            st.link.disconnect();
+            st.ui_events = None;
+            st.last_lang_bar = None;
             res
         };
         let _ = session_id;
@@ -408,19 +500,12 @@ impl TextService {
                     let _ = km.UnadviseKeyEventSink(tid);
                 }
             }
-            if comp_cookie != TF_INVALID_COOKIE {
-                if let Ok(cm) = tm.cast::<ITfCompartmentMgr>() {
-                    if let Ok(comp) =
-                        unsafe { cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
-                    {
-                        if let Ok(src) = comp.cast::<ITfSource>() {
-                            unsafe {
-                                let _ = src.UnadviseSink(comp_cookie);
-                            }
-                        }
-                    }
-                }
-            }
+            unadvise_compartment_sink(
+                &tm,
+                &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                comp_cookie,
+            );
+            unadvise_compartment_sink(&tm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, oc_cookie);
             if tm_cookie != TF_INVALID_COOKIE {
                 if let Ok(src) = tm.cast::<ITfSource>() {
                     unsafe {
@@ -463,6 +548,25 @@ impl TextService {
         self.show_toast_label(pic, label);
     }
 
+    /// Shows the result of an explicit command near the caret (also with mode toasts turned
+    /// off). While composing it covers the candidate list for a moment; the list comes back.
+    fn show_message(&self, pic: Option<&ITfContext>, text: &str) {
+        if self.inner.borrow().last_caret_rect.is_none() {
+            if let Some(ctx) = pic {
+                let (_, caret) = self.read_context_and_caret(ctx);
+                if let Some(rc) = caret {
+                    self.inner.borrow_mut().last_caret_rect = Some(rc);
+                }
+            }
+        }
+        let mut st = self.inner.borrow_mut();
+        let caret = st.last_caret_rect;
+        let over_list = st.session.is_composing();
+        if let Some(wnd) = st.ensure_candidate_window() {
+            wnd.show_toast(text, caret, over_list);
+        }
+    }
+
     fn toggle_punctuation_mode(&self, pic: Option<&ITfContext>) {
         let (chinese_punct, is_composing) = {
             let mut st = self.inner.borrow_mut();
@@ -492,20 +596,49 @@ impl TextService {
     }
 
     fn read_context_and_caret(&self, context: &ITfContext) -> (String, Option<RECT>) {
+        let read = self.read_context(context);
+        (read.text, read.caret)
+    }
+
+    /// Text before the caret, caret rectangle, private-field and empty-selection flags.
+    fn read_context(&self, context: &ITfContext) -> ContextRead {
         let (tid, comp) = {
             let st = self.inner.borrow();
             let comp = st.composition.borrow().clone();
             (st.tid, comp)
         };
-        let out = Rc::new(RefCell::new((String::new(), None)));
+        let out = Rc::new(RefCell::new(ContextRead::default()));
         let sess: ITfEditSession =
             ReadContextAndCaretSession::new(context.clone(), comp, Rc::clone(&out)).into();
-        let _ = unsafe { context.RequestEditSession(tid, &sess, TF_ES_SYNC | TF_ES_READ) };
-        let res = out.borrow().clone();
-        res
+        let ran = unsafe { context.RequestEditSession(tid, &sess, TF_ES_SYNC | TF_ES_READ) };
+        let read = out.borrow().clone();
+        if !request_edit_session_failed(&ran) {
+            self.inner.borrow_mut().private_input = read.private;
+        }
+        read
+    }
+
+    /// B8: Backspace right after a learned commit un-learns it only while the commit is still
+    /// in place: little time passed, no mouse click since, nothing selected and the committed
+    /// text still ends right before the caret.
+    fn undo_still_valid(&self, context: Option<&ITfContext>) -> bool {
+        let guard = self.inner.borrow_mut().undo_guard.take();
+        let (Some(guard), Some(context)) = (guard, context) else {
+            return false;
+        };
+        if guard.at.elapsed() > UNDO_WINDOW || mouse_press_mark() != guard.mouse {
+            return false;
+        }
+        let read = self.read_context(context);
+        read.collapsed && !read.private && commit_precedes_caret(&read.text, &guard.text)
     }
 
     fn run_cancel_composition(&self, context: &ITfContext, sync: bool) {
+        self.run_end_composition(context, "", sync);
+    }
+
+    /// Ends the current composition, leaving `keep` in the document (empty = discard it).
+    fn run_end_composition(&self, context: &ITfContext, keep: &str, sync: bool) {
         let (tid, comp) = {
             let st = self.inner.borrow();
             let comp = st.composition.borrow_mut().take();
@@ -514,7 +647,8 @@ impl TextService {
         if comp.is_none() {
             return;
         }
-        let sess: ITfEditSession = CancelCompositionSession::new(context.clone(), comp).into();
+        let sess: ITfEditSession =
+            CancelCompositionSession::keeping(context.clone(), comp, keep).into();
         let flags = if sync {
             TF_ES_SYNC | TF_ES_READWRITE
         } else {
@@ -647,25 +781,36 @@ impl TextService_Impl {
         let cookie = adv_tm_res?;
         self.inner.borrow_mut().thread_mgr_cookie = cookie;
 
+        // Routes from the candidate window and the tray menu back to this text service. They
+        // hold weak references, so they never keep it alive.
+        let weak_ui = self.to_interface::<ITfKeyEventSink>().downgrade().ok();
+        let ui_events: CandidateEventHandler = Rc::new(move |event| {
+            if let Some(sink) = weak_ui.as_ref().and_then(|w| w.upgrade()) {
+                if let Ok(this) = sink.cast_object_ref::<TextService>() {
+                    this.on_candidate_event(event);
+                }
+            }
+        });
+        self.inner.borrow_mut().ui_events = Some(ui_events);
+
         let mut lb_hr: Option<u32> = None;
         if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (init_mode, init_punct, init_force_punct) = {
-                let st = self.inner.borrow();
-                (
-                    st.session.mode(),
-                    st.session.chinese_punct(),
-                    st.session.force_chinese_punct(),
-                )
-            };
+            let init_state = self.inner.borrow().lang_bar_state(true);
             let weak_inner: Weak<RefCell<TextServiceState>> = Rc::downgrade(&self.inner);
+            let weak_cmd = self.to_interface::<ITfKeyEventSink>().downgrade().ok();
             let btn = ComObject::new(LangBarModeButton::new(
                 g.clsid,
-                init_mode,
-                init_punct,
-                init_force_punct,
+                init_state,
                 Box::new(move || {
                     if let Some(inner_rc) = weak_inner.upgrade() {
                         toggle_mode_from_lang_bar(&inner_rc);
+                    }
+                }),
+                Box::new(move |cmd| {
+                    if let Some(sink) = weak_cmd.as_ref().and_then(|w| w.upgrade()) {
+                        if let Ok(this) = sink.cast_object_ref::<TextService>() {
+                            this.on_lang_bar_command(cmd);
+                        }
                     }
                 }),
             ));
@@ -679,22 +824,24 @@ impl TextService_Impl {
             }
         }
 
+        // Switching to Pyn turns it on. Afterwards the application, the system IME hotkey or the
+        // user may close it through OPENCLOSE, which is respected (`on_open_close_changed`).
+        set_keyboard_open(&self.inner);
         self.sync_mode_compartment();
-        let mut conv_hr: Option<u32> = None;
-        if let Ok(cm) = tm.cast::<ITfCompartmentMgr>() {
-            if let Ok(comp) =
-                unsafe { cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
-            {
-                if let Ok(comp_src) = comp.cast::<ITfSource>() {
-                    let comp_sink: ITfCompartmentEventSink = self.to_interface();
-                    let adv_conv =
-                        unsafe { comp_src.AdviseSink(&ITfCompartmentEventSink::IID, &comp_sink) };
-                    conv_hr = Some(res_unit_hr(&adv_conv));
-                    if let Ok(ck) = adv_conv {
-                        self.inner.borrow_mut().conv_comp_cookie = ck;
-                    }
-                }
-            }
+        let comp_sink: ITfCompartmentEventSink = self.to_interface();
+        let adv_conv = advise_compartment_sink(
+            &tm,
+            &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+            &comp_sink,
+        );
+        let conv_hr: Option<u32> = adv_conv.as_ref().map(res_unit_hr);
+        if let Some(Ok(ck)) = adv_conv {
+            self.inner.borrow_mut().conv_comp_cookie = ck;
+        }
+        if let Some(Ok(ck)) =
+            advise_compartment_sink(&tm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &comp_sink)
+        {
+            self.inner.borrow_mut().openclose_cookie = ck;
         }
 
         if is_enabled() {
@@ -711,6 +858,9 @@ impl TextService_Impl {
             );
         }
 
+        // Reach (or start) the server now, so the model loads before the first key.
+        self.inner.borrow_mut().link.poll();
+        self.refresh_lang_bar();
         Ok(())
     }
 
@@ -770,6 +920,7 @@ impl TextService_Impl {
         let comp_sink: ITfCompositionSink = self.to_interface();
         let caret_out = Rc::new(RefCell::new(None));
         let context_out = Rc::new(RefCell::new(None));
+        let private_out = Rc::new(Cell::new(false));
         let sess: ITfEditSession = UpdateCompositionSession::new(
             context.clone(),
             comp_slot,
@@ -778,6 +929,7 @@ impl TextService_Impl {
             atom,
             Rc::clone(&caret_out),
             Rc::clone(&context_out),
+            Rc::clone(&private_out),
         )
         .into();
         let flags = if sync {
@@ -824,6 +976,10 @@ impl TextService_Impl {
             self.inner.borrow_mut().last_caret_rect = new_caret;
         }
         let pre_ctx = context_out.borrow().clone();
+        if pre_ctx.is_some() {
+            // The session ran synchronously, so it also checked the field's input scope.
+            self.inner.borrow_mut().private_input = private_out.get();
+        }
         (ok, pre_ctx)
     }
 
@@ -861,62 +1017,35 @@ impl TextService_Impl {
     }
 
     fn apply_shift_toggle_action(&self, pic: Option<&ITfContext>, action: KeyAction) {
+        let tm = self.inner.borrow().thread_mgr.clone();
+        if !keyboard_open(tm.as_ref()) {
+            // Closed (B11): a clean Shift tap opens Pyn again, in Chinese.
+            if !matches!(action, KeyAction::PassThrough) {
+                {
+                    let mut st = self.inner.borrow_mut();
+                    st.session.reset_composing();
+                    st.session.set_mode(InputMode::Chinese);
+                }
+                set_keyboard_open(&self.inner);
+                self.sync_mode_compartment();
+                tsf_log!("compartment", "Shift tap opened the keyboard");
+                self.show_mode_toast_now(pic);
+            }
+            self.refresh_lang_bar();
+            return;
+        }
         self.sync_mode_compartment();
         match action {
             KeyAction::UpdateComposition { need_convert } => {
                 if need_convert {
-                    let (inline_preedit, rem_keys, locked_prefix, sid, ctx_text) = {
+                    let (inline_preedit, ctx_text) = {
                         let st = self.inner.borrow();
-                        (
-                            st.session.inline_preedit(),
-                            st.session.keys().to_owned(),
-                            st.session.locked_text(),
-                            st.session_id,
-                            st.last_context_text.clone(),
-                        )
+                        (st.session.inline_preedit(), st.last_context_text.clone())
                     };
                     if let Some(ctx) = pic {
                         let _ = self.run_update_composition_with_sync(ctx, inline_preedit, false);
                     }
-                    let convert_ctx = if locked_prefix.is_empty() {
-                        ctx_text
-                    } else {
-                        format!("{ctx_text}{locked_prefix}")
-                    };
-                    let resp = self.inner.borrow_mut().send_ipc(&IpcRequest::Convert {
-                        session_id: sid,
-                        context: convert_ctx,
-                        keys: rem_keys.clone(),
-                        limit: 250,
-                    });
-                    if let Some(IpcResponse::Candidates {
-                        candidates,
-                        config_revision,
-                        items,
-                        segmented_preedit,
-                        first_char_offset,
-                        first_syllable_len,
-                        ..
-                    }) = resp
-                    {
-                        let mut st = self.inner.borrow_mut();
-                        if !items.is_empty() {
-                            st.session.set_rich_candidates(
-                                items,
-                                segmented_preedit,
-                                first_char_offset,
-                                first_syllable_len,
-                            );
-                        } else {
-                            st.session.set_candidates(candidates);
-                        }
-                        if config_revision != 0 && config_revision != st.config_revision {
-                            st.sync_config_from_server(true);
-                        }
-                    } else {
-                        let mut st = self.inner.borrow_mut();
-                        st.session.set_candidates(vec![rem_keys]);
-                    }
+                    self.request_candidates(ctx_text);
                 } else {
                     self.refresh_english_suggestions_from_server(false);
                 }
@@ -946,6 +1075,7 @@ impl TextService_Impl {
         if matches!(ev, KeyEvent::ShiftUp) {
             let pending = self.inner.borrow().session.shift_pending_tap();
             if pending {
+                self.cancel_shift_tap_if_clicked();
                 let action = self.inner.borrow_mut().session.handle_key(ev, mods);
                 self.apply_shift_toggle_action(pic, action);
                 return true;
@@ -954,25 +1084,345 @@ impl TextService_Impl {
         false
     }
 
+    /// Asks the server for candidates of the current keys after `ctx_text` (and the locked
+    /// prefix) and stores them; without an answer (offline, model loading) the raw keys are the
+    /// only candidate.
+    fn request_candidates(&self, ctx_text: String) {
+        let (rem_keys, locked_prefix, sid) = {
+            let st = self.inner.borrow();
+            (
+                st.session.keys().to_owned(),
+                st.session.locked_text(),
+                st.session_id,
+            )
+        };
+        let convert_ctx = if locked_prefix.is_empty() {
+            ctx_text
+        } else {
+            format!("{ctx_text}{locked_prefix}")
+        };
+        let resp = self.inner.borrow_mut().send_ipc(&IpcRequest::Convert {
+            session_id: sid,
+            context: convert_ctx,
+            keys: rem_keys.clone(),
+            limit: 250,
+        });
+        let mut st = self.inner.borrow_mut();
+        if let Some(IpcResponse::Candidates {
+            candidates,
+            config_revision,
+            items,
+            segmented_preedit,
+            first_char_offset,
+            first_syllable_len,
+            ..
+        }) = resp
+        {
+            if !items.is_empty() {
+                st.session.set_rich_candidates(
+                    items,
+                    segmented_preedit,
+                    first_char_offset,
+                    first_syllable_len,
+                );
+            } else {
+                st.session.set_candidates(candidates);
+            }
+            if config_revision != 0 && config_revision != st.config_revision {
+                st.sync_config_from_server(true);
+            }
+        } else {
+            st.session.set_candidates(vec![rem_keys]);
+        }
+    }
+
+    /// Converts the current keys again without touching the document (the server came back or
+    /// forgot a word) and redraws the candidates.
+    fn reconvert(&self) {
+        let (action, ctx_text) = {
+            let mut st = self.inner.borrow_mut();
+            (st.session.refresh_action(), st.last_context_text.clone())
+        };
+        match action {
+            KeyAction::UpdateComposition { need_convert: true } => {
+                self.request_candidates(ctx_text)
+            }
+            KeyAction::UpdateComposition {
+                need_convert: false,
+            } => self.refresh_english_suggestions_from_server(false),
+            _ => {}
+        }
+        self.inner.borrow_mut().render_candidates();
+    }
+
+    /// Context of the live composition, else the focused document's top context.
+    fn composition_context(&self) -> Option<ITfContext> {
+        let (comp, tm) = {
+            let st = self.inner.borrow();
+            let comp = st.composition.borrow().clone();
+            (comp, st.thread_mgr.clone())
+        };
+        let from_comp = comp
+            .and_then(|c| unsafe { c.GetRange() }.ok())
+            .and_then(|r| unsafe { r.GetContext() }.ok());
+        if from_comp.is_some() {
+            return from_comp;
+        }
+        let dm = unsafe { tm?.GetFocus() }.ok()?;
+        unsafe { dm.GetTop() }.ok()
+    }
+
+    /// Runs an action that came from the mouse (pick, wheel paging) the way a key would.
+    fn apply_ui_action(&self, action: KeyAction) {
+        if matches!(action, KeyAction::PassThrough | KeyAction::ConsumedNoChange) {
+            return;
+        }
+        if let Some(context) = self.composition_context() {
+            let _ = self.execute_action(&context, action);
+        }
+    }
+
+    /// Clicks, wheel steps and timers of the candidate window (B5, A4, B7).
+    fn on_candidate_event(&self, event: CandidateEvent) {
+        // A key or another event is being handled (re-entered through a nested message loop).
+        if self.inner.try_borrow_mut().is_err() {
+            return;
+        }
+        match event {
+            CandidateEvent::Pick(index) => {
+                let action = {
+                    let mut st = self.inner.borrow_mut();
+                    if !st.session.is_composing() {
+                        return;
+                    }
+                    st.session.pick_on_page(index)
+                };
+                self.apply_ui_action(action);
+            }
+            CandidateEvent::Page(next) => {
+                let action = {
+                    let mut st = self.inner.borrow_mut();
+                    if !st.session.is_composing() {
+                        return;
+                    }
+                    let key = if next {
+                        KeyEvent::PageDown
+                    } else {
+                        KeyEvent::PageUp
+                    };
+                    st.session.handle_key(key, KeyModifiers::default())
+                };
+                self.apply_ui_action(action);
+            }
+            CandidateEvent::StatusTick => {
+                let (changed, composing, connected) = {
+                    let mut st = self.inner.borrow_mut();
+                    let before = st.link.status();
+                    st.link.poll();
+                    let now = st.link.status();
+                    (
+                        now != before,
+                        st.session.is_composing(),
+                        now == LinkStatus::Connected,
+                    )
+                };
+                if changed && composing {
+                    if connected {
+                        self.reconvert();
+                    } else {
+                        self.inner.borrow_mut().render_candidates();
+                    }
+                }
+            }
+            CandidateEvent::ToastDone => {
+                let mut st = self.inner.borrow_mut();
+                if st.session.is_composing() {
+                    st.render_candidates();
+                }
+            }
+        }
+        self.refresh_lang_bar();
+    }
+
+    /// Right-click menu of the tray button (B6).
+    fn on_lang_bar_command(&self, command: LangBarCommand) {
+        if self.inner.try_borrow_mut().is_err() {
+            return;
+        }
+        match command {
+            LangBarCommand::MenuOpening => {
+                // Fresh state for the menu, without keeping the host waiting long.
+                let mut st = self.inner.borrow_mut();
+                st.link.begin_budget(MENU_IPC_BUDGET);
+                st.link.poll();
+                st.sync_config_from_server(true);
+                st.link.end_budget();
+            }
+            LangBarCommand::OpenSettings => {
+                if let Err(e) = launch_settings() {
+                    tsf_log!("langbar", "open settings failed: {}", e);
+                    self.show_message(None, "没能打开设置程序");
+                }
+            }
+            LangBarCommand::TogglePunct => self.toggle_punctuation_mode(None),
+            LangBarCommand::ToggleLearningPause => self.toggle_learning_pause(),
+            LangBarCommand::RestartServer => {
+                let restarted = self.inner.borrow_mut().link.restart();
+                self.show_message(
+                    None,
+                    if restarted {
+                        "正在重启服务…"
+                    } else {
+                        "没能重启服务，请在设置程序里操作"
+                    },
+                );
+            }
+        }
+        self.refresh_lang_bar();
+    }
+
+    /// Tray menu: pause / resume learning. Only with a connected server and within
+    /// `MENU_IPC_BUDGET`, since the host's UI thread waits for it.
+    fn toggle_learning_pause(&self) {
+        let msg = {
+            let mut st = self.inner.borrow_mut();
+            if st.link.status() == LinkStatus::Connected {
+                st.link.begin_budget(MENU_IPC_BUDGET);
+                let msg = st.flip_learning_pause();
+                st.link.end_budget();
+                msg
+            } else {
+                "服务未连接，没能切换学习"
+            }
+        };
+        self.show_message(None, msg);
+    }
+
+    /// Ctrl+Del (B7): the server forgets the highlighted candidate if it was learned.
+    fn forget_highlighted(&self, context: &ITfContext) {
+        let Some(text) = self.inner.borrow().session.highlighted_candidate() else {
+            return;
+        };
+        let resp = self
+            .inner
+            .borrow_mut()
+            .send_ipc(&IpcRequest::ForgetUserWord { text });
+        let msg = match resp {
+            Some(IpcResponse::Ack { ok: true }) => {
+                self.reconvert();
+                "已删除学习记录"
+            }
+            Some(IpcResponse::Ack { ok: false }) => "这个词不是学来的",
+            Some(IpcResponse::Error { message }) if message == ERR_MODEL_LOADING => {
+                "正在加载，请稍后再试"
+            }
+            Some(_) => "没能删除",
+            None => "服务未连接",
+        };
+        self.show_message(Some(context), msg);
+    }
+
+    /// B10: a mouse click while Shift was held (Shift+click, drag-select) makes the release no
+    /// tap.
+    fn cancel_shift_tap_if_clicked(&self) {
+        let mut st = self.inner.borrow_mut();
+        if let Some(mark) = st.shift_mouse_mark.take() {
+            if mark != mouse_press_mark() {
+                st.session.cancel_shift_tap();
+            }
+        }
+    }
+
+    fn refresh_lang_bar(&self) {
+        refresh_lang_bar_for(&self.inner);
+    }
+
+    /// OPENCLOSE changed (B11). Closed by the application or the system IME hotkey: the
+    /// Chinese already composed stays, the rest of the composition goes and keys pass through
+    /// until it is opened again.
+    fn on_open_close_changed(&self) {
+        let Ok(tm) = self.inner.try_borrow().map(|st| st.thread_mgr.clone()) else {
+            return;
+        };
+        let open = keyboard_open(tm.as_ref());
+        tsf_log!("compartment", "OnChange OPENCLOSE open={}", open);
+        if !open {
+            self.abandon_composition();
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                st.clear_transient_key_state();
+                st.hide_candidate_window();
+            }
+        }
+        self.refresh_lang_bar();
+    }
+
+    /// Ends the composition the way a focus change does: the Chinese already locked in stays in
+    /// the document, the pinyin goes and nothing is learned.
+    fn abandon_composition(&self) {
+        let keep = match self.inner.try_borrow() {
+            Ok(st) if st.session.is_composing() => st.session.locked_text(),
+            _ => return,
+        };
+        if let Some(context) = self.composition_context() {
+            self.run_end_composition(&context, &keep, false);
+        }
+        let Ok(mut st) = self.inner.try_borrow_mut() else {
+            return;
+        };
+        st.session.reset_composing();
+        st.last_test_key = None;
+        if let Ok(mut comp) = st.composition.try_borrow_mut() {
+            *comp = None;
+        }
+        st.hide_candidate_window();
+        let sid = st.session_id;
+        let _ = st.send_ipc(&IpcRequest::ResetSession { session_id: sid });
+    }
+
+    /// B11: while closed every key goes to the application, but Shift taps are still followed,
+    /// so that a clean tap (the same rules as the Chinese/English toggle) opens Pyn again.
+    fn note_key_while_closed(&self, pic: Option<&ITfContext>, wparam: usize, lparam: isize) {
+        let is_repeat = ((lparam as u32) & 0x4000_0000) != 0;
+        let (ev, mods) = map_win_key(wparam, false);
+        let dropped = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            let dropped = st.session.consume_dropped_shift_tap(ev, mods);
+            st.session.note_test_key_with_repeat(ev, mods, is_repeat);
+            if matches!(ev, KeyEvent::ShiftDown) && !is_repeat {
+                if let Some(side) = shift_side(wparam, lparam) {
+                    st.session.note_shift_side(side);
+                }
+                st.shift_mouse_mark = Some(mouse_press_mark());
+            }
+            dropped
+        };
+        if let Some(action) = dropped {
+            self.apply_shift_toggle_action(pic, action);
+        }
+    }
+
+    fn note_key_up(&self, wparam: usize) {
+        if (wparam & 0xFF) as u16 == VK_BACK.0 {
+            self.inner.borrow_mut().swallow_backspace_repeat = false;
+        }
+    }
+
     fn execute_action(&self, context: &ITfContext, action: KeyAction) -> bool {
         match action {
             KeyAction::PassThrough | KeyAction::ConsumedNoChange => true,
             KeyAction::PassThroughAndUndo => {
+                let still_valid = self.undo_still_valid(Some(context));
                 let mut st = self.inner.borrow_mut();
                 let sid = st.session_id;
-                let _ = st.send_ipc(&IpcRequest::Undo { session_id: sid });
+                if still_valid && !st.private_input {
+                    let _ = st.send_ipc(&IpcRequest::Undo { session_id: sid });
+                }
                 true
             }
             KeyAction::UpdateComposition { need_convert } => {
-                let (inline_preedit, rem_keys, locked_prefix, sid) = {
-                    let st = self.inner.borrow();
-                    (
-                        st.session.inline_preedit(),
-                        st.session.keys().to_owned(),
-                        st.session.locked_text(),
-                        st.session_id,
-                    )
-                };
+                let inline_preedit = self.inner.borrow().session.inline_preedit();
                 self.ensure_layout_sink(context);
                 let (ok, pre_ctx) = self.run_update_composition(context, inline_preedit);
                 if !ok {
@@ -994,52 +1444,14 @@ impl TextService_Impl {
                         }
                         None => self.read_context_and_caret(context),
                     };
-                    let convert_ctx = if locked_prefix.is_empty() {
-                        ctx_text.clone()
-                    } else {
-                        format!("{ctx_text}{locked_prefix}")
-                    };
-                    let resp = {
+                    {
                         let mut st = self.inner.borrow_mut();
-                        st.last_context_text = ctx_text;
+                        st.last_context_text = ctx_text.clone();
                         if let Some(rc) = caret {
                             st.last_caret_rect = Some(rc);
                         }
-                        st.send_ipc(&IpcRequest::Convert {
-                            session_id: sid,
-                            context: convert_ctx,
-                            keys: rem_keys.clone(),
-                            limit: 250,
-                        })
-                    };
-                    if let Some(IpcResponse::Candidates {
-                        candidates,
-                        config_revision,
-                        items,
-                        segmented_preedit,
-                        first_char_offset,
-                        first_syllable_len,
-                        ..
-                    }) = resp
-                    {
-                        let mut st = self.inner.borrow_mut();
-                        if !items.is_empty() {
-                            st.session.set_rich_candidates(
-                                items,
-                                segmented_preedit,
-                                first_char_offset,
-                                first_syllable_len,
-                            );
-                        } else {
-                            st.session.set_candidates(candidates);
-                        }
-                        if config_revision != 0 && config_revision != st.config_revision {
-                            st.sync_config_from_server(true);
-                        }
-                    } else {
-                        let mut st = self.inner.borrow_mut();
-                        st.session.set_candidates(vec![rem_keys]);
                     }
+                    self.request_candidates(ctx_text);
                 } else {
                     if let Some(ctx_s) = pre_ctx {
                         self.inner.borrow_mut().last_context_text = ctx_s;
@@ -1063,12 +1475,25 @@ impl TextService_Impl {
                 learn_text,
             } => {
                 let has_trailing_punct = learn_text.as_deref().is_some_and(|lt| text != lt);
+                let committed = text.clone();
                 self.run_commit_text(context, text);
                 let mut st = self.inner.borrow_mut();
                 st.hide_candidate_window();
+                // How the commit looks, for the Backspace undo checks (B8).
+                st.undo_guard = st.session.undo_armed().then(|| UndoGuard {
+                    at: Instant::now(),
+                    text: committed,
+                    mouse: mouse_press_mark(),
+                });
                 let sid = st.session_id;
                 let ctx_text = st.last_context_text.clone();
-                if let (Some(lk), Some(lt)) = (learn_keys, learn_text) {
+                // Nothing typed into a password / PIN / private field is ever learned.
+                let learn = if st.private_input {
+                    None
+                } else {
+                    learn_keys.zip(learn_text)
+                };
+                if let Some((lk, lt)) = learn {
                     let _ = st.send_ipc(&IpcRequest::Commit {
                         session_id: sid,
                         context: ctx_text,
@@ -1119,12 +1544,53 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     }
 }
 
+// TSF calls these on the host's UI thread. Each runs behind `catch_panic`: a bug costs at most this
+// one key or focus event (the key then goes to the application), never the host process.
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
+        catch_panic("key OnSetFocus", || Ok(()), || {
+            self.on_key_sink_focus(fforeground)
+        })
+    }
+
+    fn OnTestKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        catch_panic("OnTestKeyDown", || Ok(BOOL(0)), || {
+            self.on_test_key_down(pic, wparam, lparam)
+        })
+    }
+
+    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        catch_panic("OnTestKeyUp", || Ok(BOOL(0)), || {
+            self.on_test_key_up(pic, wparam, lparam)
+        })
+    }
+
+    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        catch_panic("OnKeyDown", || Ok(BOOL(0)), || {
+            self.on_key_down(pic, wparam, lparam)
+        })
+    }
+
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        catch_panic("OnKeyUp", || Ok(BOOL(0)), || {
+            self.on_key_up(pic, wparam, lparam)
+        })
+    }
+
+    fn OnPreservedKey(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+        catch_panic("OnPreservedKey", || Ok(BOOL(0)), || {
+            self.on_preserved_key(pic, rguid)
+        })
+    }
+}
+
+impl TextService_Impl {
+    fn on_key_sink_focus(&self, fforeground: BOOL) -> Result<()> {
         if !fforeground.as_bool() {
             let mut st = self.inner.borrow_mut();
             let mode = st.session.mode();
             st.session.on_focus_change();
+            st.clear_transient_key_state();
             st.last_test_key = None;
             st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
@@ -1143,7 +1609,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         Ok(())
     }
 
-    fn OnTestKeyDown(
+    fn on_test_key_down(
         &self,
         pic: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
@@ -1152,15 +1618,13 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let vk = (wparam.0 & 0xFF) as u16;
         let tm_opt = self.inner.borrow().thread_mgr.clone();
         let disabled_info = inspect_context_disabled(tm_opt.as_ref(), pic.as_ref());
-        if disabled_info.any_disabled() {
-            let mut st = self.inner.borrow_mut();
-            if st.session.is_composing() {
-                st.session.reset_composing();
-                st.last_test_key = None;
-                *st.composition.borrow_mut() = None;
-                st.hide_candidate_window();
+        // Closed through OPENCLOSE (B11): like a disabled field, keys go to the application.
+        let closed = !keyboard_open(tm_opt.as_ref());
+        if disabled_info.any_disabled() || closed {
+            self.abandon_composition();
+            if closed && !disabled_info.any_disabled() {
+                self.note_key_while_closed(pic.as_ref(), wparam.0, lparam.0);
             }
-            drop(st);
             if is_enabled() {
                 let oc = tm_opt
                     .as_ref()
@@ -1184,6 +1648,29 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
         let is_repeat = ((lparam.0 as u32) & 0x4000_0000) != 0;
         let (ev, mods) = map_win_key(wparam.0, false);
+
+        // B9: auto-repeat of the Backspace that emptied the composition is swallowed until the
+        // key is released; any new key press ends that.
+        {
+            let mut st = self.inner.borrow_mut();
+            if st.swallow_backspace_repeat {
+                if vk == VK_BACK.0 && is_repeat && !st.session.is_composing() {
+                    return Ok(BOOL(1));
+                }
+                if !is_pure_modifier_or_toggle_vk(vk) {
+                    st.swallow_backspace_repeat = false;
+                }
+            }
+        }
+
+        // B7: Ctrl+Del while composing forgets the highlighted candidate (in OnKeyDown).
+        if is_forget_key(vk, mods) {
+            let mut st = self.inner.borrow_mut();
+            if st.session.is_composing() && st.session.highlighted_candidate().is_some() {
+                st.last_test_key = Some((wparam.0, ev, mods));
+                return Ok(BOOL(1));
+            }
+        }
 
         if vk == VK_OEM_PERIOD.0 && mods.ctrl && !mods.alt && !mods.shift && !mods.win {
             let mode = {
@@ -1235,6 +1722,13 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 None
             };
             st.session.note_test_key_with_repeat(ev, mods, is_repeat);
+            if matches!(ev, KeyEvent::ShiftDown) && !is_repeat {
+                // B10: which Shift went down, and the mouse state, to judge the release.
+                if let Some(side) = shift_side(wparam.0, lparam.0) {
+                    st.session.note_shift_side(side);
+                }
+                st.shift_mouse_mark = Some(mouse_press_mark());
+            }
             let fallback_commit = if !eaten
                 && !mods.ctrl
                 && !mods.alt
@@ -1268,9 +1762,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             let mut st = self.inner.borrow_mut();
             st.hide_candidate_window();
             let _ = st.send_ipc(&IpcRequest::ResetSession { session_id: sid });
-        } else if fire_undo {
+        } else if fire_undo && self.undo_still_valid(pic.as_ref()) {
             let mut st = self.inner.borrow_mut();
-            let _ = st.send_ipc(&IpcRequest::Undo { session_id: sid });
+            if !st.private_input {
+                let _ = st.send_ipc(&IpcRequest::Undo { session_id: sid });
+            }
         }
         tsf_log!(
             "key",
@@ -1280,20 +1776,22 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             composing,
             eaten
         );
+        self.refresh_lang_bar();
         Ok(BOOL::from(eaten))
     }
 
-    fn OnTestKeyUp(
+    fn on_test_key_up(
         &self,
         pic: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
+        self.note_key_up(wparam.0);
         let _ = self.handle_shift_release_event(pic.as_ref(), wparam.0);
         Ok(BOOL(0))
     }
 
-    fn OnKeyDown(
+    fn on_key_down(
         &self,
         pic: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
@@ -1303,15 +1801,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let is_repeat = ((lparam.0 as u32) & 0x4000_0000) != 0;
         let tm_opt = self.inner.borrow().thread_mgr.clone();
         let disabled_info = inspect_context_disabled(tm_opt.as_ref(), pic.as_ref());
-        if disabled_info.any_disabled() {
-            let mut st = self.inner.borrow_mut();
-            if st.session.is_composing() {
-                st.session.reset_composing();
-                st.last_test_key = None;
-                *st.composition.borrow_mut() = None;
-                st.hide_candidate_window();
+        let closed = !keyboard_open(tm_opt.as_ref());
+        if disabled_info.any_disabled() || closed {
+            self.abandon_composition();
+            if closed && !disabled_info.any_disabled() {
+                self.note_key_while_closed(pic.as_ref(), wparam.0, lparam.0);
             }
-            drop(st);
             tsf_log!(
                 "key",
                 "OnKeyDown vk=0x{:02x} DISABLED kbd_dis={} empty={} tm_dis={}",
@@ -1330,6 +1825,18 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 _ => map_win_key(wparam.0, false),
             }
         };
+        if vk == VK_BACK.0 && is_repeat {
+            let st = self.inner.borrow();
+            if st.swallow_backspace_repeat && !st.session.is_composing() {
+                return Ok(BOOL(1));
+            }
+        }
+        if is_forget_key(vk, mods) && self.inner.borrow().session.is_composing() {
+            if !is_repeat {
+                self.forget_highlighted(context);
+            }
+            return Ok(BOOL(1));
+        }
         if vk == VK_OEM_PERIOD.0 && mods.ctrl && !mods.alt && !mods.shift && !mods.win {
             let skip = is_repeat
                 || self
@@ -1364,6 +1871,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             );
             return Ok(BOOL(1));
         }
+        let was_composing = self.inner.borrow().session.is_composing();
         let need_ctx = self.inner.borrow().session.needs_idle_punct_context(ev, mods);
         let action = if need_ctx {
             let (ctx_str, _) = self.read_context_and_caret(context);
@@ -1378,6 +1886,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let act_name = action_name(&action);
         let eaten = !matches!(action, KeyAction::PassThrough | KeyAction::PassThroughAndUndo);
         let applied = self.execute_action(context, action);
+        if matches!(ev, KeyEvent::Backspace) && was_composing {
+            let mut st = self.inner.borrow_mut();
+            st.swallow_backspace_repeat = !st.session.is_composing();
+        }
         tsf_log!(
             "key",
             "OnKeyDown vk=0x{:02x} action={} eaten={} applied={}",
@@ -1386,25 +1898,33 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             eaten,
             applied
         );
+        self.refresh_lang_bar();
         Ok(BOOL::from(eaten && applied))
     }
 
-    fn OnKeyUp(
+    fn on_key_up(
         &self,
         pic: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
+        self.note_key_up(wparam.0);
         let _ = self.handle_shift_release_event(pic.as_ref(), wparam.0);
         Ok(BOOL(0))
     }
 
-    fn OnPreservedKey(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+    fn on_preserved_key(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
         if rguid.is_null() {
             return Ok(BOOL(0));
         }
         let guid = unsafe { *rguid };
         let g = active_guids();
+        // Closed through OPENCLOSE (B11): the punctuation hotkeys belong to the application; a
+        // Shift tap still opens Pyn again (`apply_shift_toggle_action`).
+        let open = keyboard_open(self.inner.borrow().thread_mgr.as_ref());
+        if guid != g.preserved_key_shift && !open {
+            return Ok(BOOL(0));
+        }
         if guid == g.preserved_key_shift {
             if key_down(VK_CONTROL.0)
                 || key_down(VK_MENU.0)
@@ -1422,6 +1942,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 );
                 return Ok(BOOL(0));
             }
+            self.cancel_shift_tap_if_clicked();
             let action = self.inner.borrow_mut().session.take_preserved_shift_tap();
             if let Some(act) = action {
                 self.apply_shift_toggle_action(pic.as_ref(), act);
@@ -1470,20 +1991,46 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         pdimfocus: Ref<ITfDocumentMgr>,
         pdimprevfocus: Ref<ITfDocumentMgr>,
     ) -> Result<()> {
+        catch_panic("thread OnSetFocus", || Ok(()), || {
+            self.on_thread_focus(pdimfocus, pdimprevfocus)
+        })
+    }
+
+    fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl TextService_Impl {
+    fn on_thread_focus(
+        &self,
+        pdimfocus: Ref<ITfDocumentMgr>,
+        pdimprevfocus: Ref<ITfDocumentMgr>,
+    ) -> Result<()> {
         let layout_sink = self.inner.borrow_mut().layout_sink.take();
         unadvise_layout_sink(layout_sink);
         if let Some(prev_dm) = pdimprevfocus.as_ref() {
             if let Ok(prev_ctx) = unsafe { prev_dm.GetTop() } {
-                self.run_cancel_composition(&prev_ctx, false);
+                // Keep the Chinese the user already locked in (`中国` of `中国renmin`) instead of
+                // deleting it with the rest of the composition; unconverted pinyin is dropped and
+                // nothing is learned from this partial input.
+                let keep = self.inner.borrow().session.locked_text();
+                self.run_end_composition(&prev_ctx, &keep, false);
             }
         }
         let tm_opt = {
             let mut st = self.inner.borrow_mut();
             st.session.on_focus_change();
+            st.clear_transient_key_state();
             st.last_test_key = None;
             st.last_preserved_punct = None;
             *st.composition.borrow_mut() = None;
             st.last_caret_rect = None;
+            st.private_input = false;
             st.hide_candidate_window();
             let sid = st.session_id;
             let _ = st.send_ipc(&IpcRequest::ResetSession { session_id: sid });
@@ -1519,16 +2066,10 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         if focus_dm && !disabled_info.any_disabled() {
             self.sync_mode_compartment();
         }
+        self.refresh_lang_bar();
         Ok(())
     }
 
-    fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        Ok(())
-    }
 }
 
 impl ITfCompositionSink_Impl for TextService_Impl {
@@ -1537,8 +2078,12 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         ecwrite: u32,
         _pcomposition: Ref<ITfComposition>,
     ) -> Result<()> {
-        let mut st = self.inner.borrow_mut();
-        *st.composition.borrow_mut() = None;
+        let Ok(mut st) = self.inner.try_borrow_mut() else {
+            return Ok(());
+        };
+        if let Ok(mut comp) = st.composition.try_borrow_mut() {
+            *comp = None;
+        }
         st.session.reset_composing();
         st.hide_candidate_window();
         drop(st);
@@ -1609,14 +2154,36 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
 
 impl ITfCompartmentEventSink_Impl for TextService_Impl {
     fn OnChange(&self, rguid: *const GUID) -> Result<()> {
+        catch_panic("OnChange", || Ok(()), || self.on_compartment_change(rguid))
+    }
+}
+
+impl TextService_Impl {
+    fn on_compartment_change(&self, rguid: *const GUID) -> Result<()> {
         if rguid.is_null() {
             return Ok(());
         }
-        if self.inner.borrow().syncing_compartment {
+        let guid = unsafe { *rguid };
+        let Ok((writing_openclose, syncing, tm_opt)) = self.inner.try_borrow().map(|st| {
+            (
+                st.writing_openclose,
+                st.syncing_compartment,
+                st.thread_mgr.clone(),
+            )
+        }) else {
+            return Ok(());
+        };
+        if guid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+            // Opened or closed by the application, the system hotkey, ... (ours are ignored).
+            if !writing_openclose {
+                self.on_open_close_changed();
+            }
             return Ok(());
         }
-        if unsafe { *rguid } == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
-            let tm_opt = self.inner.borrow().thread_mgr.clone();
+        if syncing {
+            return Ok(());
+        }
+        if guid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
             if let Some(tm) = tm_opt {
                 let disabled_info = inspect_focused_context_disabled(&tm);
                 let val_opt =
@@ -1633,21 +2200,13 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                     return Ok(());
                 }
                 if let Some(val) = val_opt {
-                    let (btn_opt, old_mode, final_mode, final_punct, final_force_punct) = {
-                        let mut st = self.inner.borrow_mut();
-                        let (old_mode, final_mode, final_punct, final_force_punct) =
-                            apply_external_conversion_mode(&mut st.session, val);
-                        (
-                            st.lang_bar_btn.clone(),
-                            old_mode,
-                            final_mode,
-                            final_punct,
-                            final_force_punct,
-                        )
+                    let Ok(mut st) = self.inner.try_borrow_mut() else {
+                        return Ok(());
                     };
-                    if let Some(btn) = btn_opt {
-                        btn.update_state(final_mode, final_punct, final_force_punct);
-                    }
+                    let (old_mode, final_mode, final_punct, final_force_punct) =
+                        apply_external_conversion_mode(&mut st.session, val);
+                    drop(st);
+                    self.refresh_lang_bar();
                     tsf_log!(
                         "compartment",
                         "OnChange CONVERSION focused_disabled=false val=0x{:x} mode={:?}->{:?} punct={} force_punct={}",
@@ -1689,7 +2248,7 @@ fn apply_external_conversion_mode(
 }
 
 fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
-    let (tm_opt, tid, mode, chinese_punct, force_chinese_punct, btn_opt) = {
+    let (tm_opt, tid, mode, chinese_punct) = {
         let mut st = inner.borrow_mut();
         if st.syncing_compartment {
             return;
@@ -1700,12 +2259,11 @@ fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
             st.tid,
             st.session.mode(),
             st.session.chinese_punct(),
-            st.session.force_chinese_punct(),
-            st.lang_bar_btn.clone(),
         )
     };
+    // OPENCLOSE is not touched here: it is opened on activation (and from the tray) and
+    // otherwise belongs to the application and the user (B11).
     if let Some(tm) = tm_opt {
-        set_compartment_i32(&tm, tid, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
         let conv_val = match (mode, chinese_punct) {
             (InputMode::Chinese, true) => {
                 (TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_SYMBOL) as i32
@@ -1720,18 +2278,67 @@ fn sync_mode_compartment_for(inner: &Rc<RefCell<TextServiceState>>) {
             conv_val,
         );
     }
-    if let Some(btn) = btn_opt {
-        btn.update_state(mode, chinese_punct, force_chinese_punct);
-    }
     inner.borrow_mut().syncing_compartment = false;
+    refresh_lang_bar_for(inner);
+}
+
+/// Opens the keyboard (`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` = 1). It has a flag of its own, so a
+/// change of OPENCLOSE by someone else is never taken for ours (and the other way round).
+fn set_keyboard_open(inner: &Rc<RefCell<TextServiceState>>) {
+    let (tm_opt, tid) = {
+        let Ok(mut st) = inner.try_borrow_mut() else {
+            return;
+        };
+        if st.writing_openclose {
+            return;
+        }
+        st.writing_openclose = true;
+        (st.thread_mgr.clone(), st.tid)
+    };
+    if let Some(tm) = tm_opt {
+        set_compartment_i32(&tm, tid, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
+    }
+    inner.borrow_mut().writing_openclose = false;
+}
+
+/// Pushes mode, punctuation, open state, service state and learning pause to the tray button
+/// when any of them changed.
+fn refresh_lang_bar_for(inner: &Rc<RefCell<TextServiceState>>) {
+    let (btn, state) = {
+        let Ok(mut st) = inner.try_borrow_mut() else {
+            return;
+        };
+        let _ = st.link.take_status_changed();
+        let open = keyboard_open(st.thread_mgr.as_ref());
+        let state = st.lang_bar_state(open);
+        if st.last_lang_bar == Some(state) {
+            return;
+        }
+        st.last_lang_bar = Some(state);
+        (st.lang_bar_btn.clone(), state)
+    };
+    if let Some(btn) = btn {
+        btn.set_state(state);
+    }
 }
 
 fn toggle_mode_from_lang_bar(inner: &Rc<RefCell<TextServiceState>>) {
+    let Ok(tm) = inner.try_borrow().map(|st| st.thread_mgr.clone()) else {
+        return;
+    };
+    let closed = !keyboard_open(tm.as_ref());
     {
-        let mut st = inner.borrow_mut();
-        let next_mode = match st.session.mode() {
-            InputMode::Chinese => InputMode::English,
-            InputMode::English => InputMode::Chinese,
+        let Ok(mut st) = inner.try_borrow_mut() else {
+            return;
+        };
+        let next_mode = if closed {
+            // Closed (system IME hotkey, the application): a click turns Pyn back on, in Chinese.
+            InputMode::Chinese
+        } else {
+            match st.session.mode() {
+                InputMode::Chinese => InputMode::English,
+                InputMode::English => InputMode::Chinese,
+            }
         };
         st.session.reset_composing();
         st.session.set_mode(next_mode);
@@ -1741,7 +2348,91 @@ fn toggle_mode_from_lang_bar(inner: &Rc<RefCell<TextServiceState>>) {
         let sid = st.session_id;
         let _ = st.send_ipc(&IpcRequest::ResetSession { session_id: sid });
     }
+    if closed {
+        set_keyboard_open(inner);
+    }
     sync_mode_compartment_for(inner);
+}
+
+/// The keyboard is not closed through `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` (unset counts as
+/// open).
+fn keyboard_open(tm: Option<&ITfThreadMgr>) -> bool {
+    tm.and_then(|t| get_compartment_i32(t, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) != Some(0)
+}
+
+/// Advises `sink` on the thread manager's compartment `guid`; `None` when the compartment or
+/// its source is unavailable.
+fn advise_compartment_sink(
+    tm: &ITfThreadMgr,
+    guid: &GUID,
+    sink: &ITfCompartmentEventSink,
+) -> Option<Result<u32>> {
+    let cm = tm.cast::<ITfCompartmentMgr>().ok()?;
+    let comp = unsafe { cm.GetCompartment(guid) }.ok()?;
+    let src = comp.cast::<ITfSource>().ok()?;
+    Some(unsafe { src.AdviseSink(&ITfCompartmentEventSink::IID, sink) })
+}
+
+fn unadvise_compartment_sink(tm: &ITfThreadMgr, guid: &GUID, cookie: u32) {
+    if cookie == TF_INVALID_COOKIE {
+        return;
+    }
+    if let Ok(cm) = tm.cast::<ITfCompartmentMgr>() {
+        if let Ok(comp) = unsafe { cm.GetCompartment(guid) } {
+            if let Ok(src) = comp.cast::<ITfSource>() {
+                unsafe {
+                    let _ = src.UnadviseSink(cookie);
+                }
+            }
+        }
+    }
+}
+
+/// Ctrl+Del (no other modifier): forget the highlighted candidate.
+fn is_forget_key(vk: u16, mods: KeyModifiers) -> bool {
+    vk == VK_DELETE.0 && mods.ctrl && !mods.alt && !mods.shift && !mods.win
+}
+
+/// Bits that flip on every press of the left, right and middle mouse buttons in this thread
+/// (the low "toggle" bit of `GetKeyState`): a different mark means a click happened in between.
+fn mouse_press_mark() -> u8 {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        .enumerate()
+        .fold(0u8, |mark, (i, vk)| {
+            mark | (((unsafe { GetKeyState(vk.0 as i32) } & 1) as u8) << i)
+        })
+}
+
+/// Which Shift key went down: the scan code in `lparam` (0x2A left, 0x36 right), else the
+/// side-specific key states.
+fn shift_side(wparam: usize, lparam: isize) -> Option<ShiftSide> {
+    let vk = (wparam & 0xFF) as u16;
+    if vk == VK_LSHIFT.0 {
+        return Some(ShiftSide::Left);
+    }
+    if vk == VK_RSHIFT.0 {
+        return Some(ShiftSide::Right);
+    }
+    match ((lparam as usize) >> 16) & 0xFF {
+        0x2A => Some(ShiftSide::Left),
+        0x36 => Some(ShiftSide::Right),
+        _ => match (key_down(VK_LSHIFT.0), key_down(VK_RSHIFT.0)) {
+            (true, false) => Some(ShiftSide::Left),
+            (false, true) => Some(ShiftSide::Right),
+            _ => None,
+        },
+    }
+}
+
+/// The committed text still ends right before the caret. `before` holds up to
+/// `CONTEXT_READ_UNITS` UTF-16 units; a longer commit must fill that whole window.
+fn commit_precedes_caret(before: &str, committed: &str) -> bool {
+    if committed.is_empty() {
+        return false;
+    }
+    before.ends_with(committed)
+        || (before.encode_utf16().count() >= CONTEXT_READ_UNITS && committed.ends_with(before))
 }
 
 fn set_compartment_i32(tm: &ITfThreadMgr, tid: u32, guid: &GUID, val: i32) {
@@ -2086,5 +2777,66 @@ mod tests {
         drop(tip);
         // Release the process-global DLL ref check cleanly only up to live objects.
         let _ = dll_ref_count();
+    }
+
+    #[test]
+    fn backspace_repeat_is_swallowed_only_after_emptying() {
+        let tip: ITfTextInputProcessorEx = TextService::new().into();
+        let imp: &TextService = unsafe { windows_core::AsImpl::as_impl(&tip) };
+        let key_sink: ITfKeyEventSink = tip.cast().expect("cast ITfKeyEventSink");
+        let wp_back = windows::Win32::Foundation::WPARAM(VK_BACK.0 as usize);
+        let repeat = windows::Win32::Foundation::LPARAM(0x4000_0001);
+        let first = windows::Win32::Foundation::LPARAM(1);
+        unsafe {
+            // Nothing composed and nothing to swallow: Backspace goes to the application.
+            assert!(!key_sink.OnTestKeyDown(None, wp_back, repeat).unwrap().as_bool());
+            imp.inner.borrow_mut().swallow_backspace_repeat = true;
+            assert!(key_sink.OnTestKeyDown(None, wp_back, repeat).unwrap().as_bool());
+            assert!(key_sink.OnTestKeyDown(None, wp_back, repeat).unwrap().as_bool());
+            // Releasing the key ends it ...
+            let _ = key_sink.OnTestKeyUp(None, wp_back, first);
+            assert!(!imp.inner.borrow().swallow_backspace_repeat);
+            assert!(!key_sink.OnTestKeyDown(None, wp_back, repeat).unwrap().as_bool());
+            // ... and so does a new press.
+            imp.inner.borrow_mut().swallow_backspace_repeat = true;
+            assert!(!key_sink.OnTestKeyDown(None, wp_back, first).unwrap().as_bool());
+            assert!(!imp.inner.borrow().swallow_backspace_repeat);
+        }
+    }
+
+    #[test]
+    fn undo_guard_shift_side_and_forget_key_helpers() {
+        assert!(commit_precedes_caret("我们说你好", "你好"));
+        assert!(!commit_precedes_caret("你好！", "你好"));
+        assert!(!commit_precedes_caret("好", "你好"));
+        assert!(!commit_precedes_caret("你好", ""));
+        // A commit longer than the 32 units read before the caret.
+        let long = "一二三四五六七八九十".repeat(4);
+        let window: String = long.chars().skip(8).collect();
+        assert_eq!(window.encode_utf16().count(), CONTEXT_READ_UNITS);
+        assert!(commit_precedes_caret(&window, &long));
+
+        assert_eq!(shift_side(VK_SHIFT.0 as usize, 0x002A_0001), Some(ShiftSide::Left));
+        assert_eq!(shift_side(VK_SHIFT.0 as usize, 0x0036_0001), Some(ShiftSide::Right));
+        assert_eq!(shift_side(VK_RSHIFT.0 as usize, 0), Some(ShiftSide::Right));
+
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(is_forget_key(VK_DELETE.0, ctrl));
+        assert!(!is_forget_key(
+            VK_DELETE.0,
+            KeyModifiers {
+                shift: true,
+                ..ctrl
+            }
+        ));
+        assert!(!is_forget_key(VK_BACK.0, ctrl));
+        assert!(!is_forget_key(VK_DELETE.0, KeyModifiers::default()));
+        // Without a click in between the mark stays the same.
+        assert_eq!(mouse_press_mark(), mouse_press_mark());
+        // Without a thread manager (not activated) the keyboard counts as open.
+        assert!(keyboard_open(None));
     }
 }

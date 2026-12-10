@@ -5,9 +5,19 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+/// Old machine-wide pipe name. Clients connect to `pipe::user_pipe_name()` (per user and logon
+/// session); the service still listens here, for its own session only, for TSF DLLs that were
+/// loaded before an upgrade.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\PynTSF_v1";
+/// Even older machine-wide name, served like [`DEFAULT_PIPE_NAME`].
 pub const LEGACY_PIPE_NAME: &str = r"\\.\pipe\InputEngineTSF_v1";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// `IpcResponse::Error` message returned for `Convert` / `SuggestEnglish` / `Commit` while the
+/// server is still loading its model. Clients show a "loading" state and retry; it is not a failure.
+/// `Undo` and the dictionary-management requests (`ListUserWords` ... `ImportUserDict`) answer it
+/// too, because the user dictionary is loaded together with the model.
+pub const ERR_MODEL_LOADING: &str = "model_loading";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -41,6 +51,47 @@ pub enum IpcRequest {
     },
     Stats,
     Shutdown,
+    /// Learned words for dictionary management, most recent first. `query` filters by substring
+    /// of the text or the pinyin (empty = all); `offset` / `limit` page the filtered list.
+    ListUserWords {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        offset: usize,
+        limit: usize,
+    },
+    /// Forget every learned entry whose text is `text` (all readings, English case-insensitive,
+    /// plus bigrams that use it). Answered with `Ack { ok: removed_any }`.
+    ForgetUserWord {
+        text: String,
+    },
+    /// Copy the user dictionary to a timestamped backup next to it, then start empty.
+    /// Answered with `Ack { ok: true }` or `Error`.
+    ClearUserDict,
+    /// Write the user dictionary (re-importable format) to `path`. `Ack` or `Error`.
+    ExportUserDict {
+        path: String,
+    },
+    /// Merge a dictionary previously written by `ExportUserDict` from `path`.
+    /// Answered with `ImportReport` or `Error`.
+    ImportUserDict {
+        path: String,
+    },
+}
+
+/// One learned entry in `IpcResponse::UserWords`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireUserWord {
+    pub text: String,
+    /// Space-separated syllables for Chinese entries (`ce lve`); empty for English words.
+    #[serde(default)]
+    pub pinyin: String,
+    /// `phrase` (boosted dictionary word), `new_word` (word the model does not know) or `english`.
+    pub kind: String,
+    /// Decayed usage count.
+    pub count: f32,
+    /// Whether the entry currently affects ranking (confirmed and not decayed away).
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -68,6 +119,10 @@ pub enum IpcResponse {
         model_loaded: bool,
         reranker_loaded: bool,
         learning_enabled: bool,
+        /// Set when the user dictionary could not be loaded cleanly at startup (backed up /
+        /// read-only this run); shown by the settings app.
+        #[serde(default)]
+        user_dict_warning: Option<String>,
     },
     Candidates {
         candidates: Vec<String>,
@@ -102,6 +157,16 @@ pub enum IpcResponse {
     },
     Error {
         message: String,
+    },
+    UserWords {
+        /// Number of entries matching the query (before paging).
+        total: usize,
+        items: Vec<WireUserWord>,
+    },
+    ImportReport {
+        added: usize,
+        merged: usize,
+        skipped: usize,
     },
 }
 

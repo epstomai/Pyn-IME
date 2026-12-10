@@ -4,12 +4,14 @@
 
 Outputs go to dist/:
   Pyn-<ver>-windows.zip       ime_tsf.dll (x64), ime_tsf_x86.dll, ime-server.exe, ime-settings.exe,
-                              models/, install.cmd / uninstall.cmd (+ .ps1)
+                              models/, install.cmd / uninstall.cmd (+ .ps1), README.txt
   Pyn-<ver>-android-arm64.apk release (non-debuggable) build, slim mobile model bundled
   SHA256SUMS.txt
 
 Windows binaries are linked with the static CRT (no VC++ redistributable needed) into a separate
-target dir (target/dist) so day-to-day dev builds are not invalidated.
+target dir (target/dist) so day-to-day dev builds are not invalidated. `--version` is baked into
+the binaries (updater version check + VERSIONINFO): CI passes the tag version (`X.Y.Z`) for
+formal releases and `X.Y.Z+dev.<run>` for builds of main; it defaults to the Cargo.toml version.
 
 APK signing: env PYN_KEYSTORE / PYN_KEYSTORE_PASS / PYN_KEY_ALIAS / PYN_KEY_PASS, defaulting to the
 local Android debug keystore (so it upgrades in place over `build_install.py` dev installs).
@@ -31,6 +33,8 @@ sys.path.insert(0, str(ROOT / "tools" / "android"))
 import build_install as android  # noqa: E402
 
 DIST = ROOT / "dist"
+# X.Y.Z with an optional SemVer pre-release (-rc.1) or build-metadata (+dev.42) suffix.
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$")
 DIST_TARGET = ROOT / "target" / "dist"
 WIN_SCRIPTS = ROOT / "tools" / "windows" / "release"
 
@@ -51,6 +55,10 @@ def workspace_version() -> str:
 def build_windows(version: str) -> Path:
     env = os.environ.copy()
     env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-feature=+crt-static").strip()
+    # Bake the published version into the binaries: `ime_ipc::updater::CURRENT_VERSION` (the update
+    # check compares against it) and the VERSIONINFO resources written by the crates' build.rs.
+    # Release tags need not match Cargo.toml, so the tag version must come from here.
+    env["PYN_RELEASE_VERSION"] = version
     common = ["--release", "--target-dir", str(DIST_TARGET)]
     run(["cargo", "build", *common, "--target", "x86_64-pc-windows-msvc",
          "-p", "ime-tsf", "-p", "ime-server", "-p", "ime-settings"], env=env)
@@ -165,7 +173,10 @@ def main() -> None:
     p.add_argument("--skip-windows", action="store_true")
     p.add_argument("--skip-android", action="store_true")
     args = p.parse_args()
-    version = args.version or workspace_version()
+    version = (args.version or workspace_version()).strip()
+    version = version[1:] if version[:1] in ("v", "V") else version
+    if not VERSION_RE.match(version):
+        sys.exit(f"--version must look like X.Y.Z (optionally -pre or +build), got {version!r}")
     DIST.mkdir(exist_ok=True)
 
     outputs: list[Path] = []

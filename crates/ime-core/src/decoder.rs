@@ -808,9 +808,11 @@ pub fn decode_rich_with_user(
         }
     }
 
-    // Tier 2: prefix words ordered longest-to-shortest.
+    // Tier 2: prefix words ordered longest-to-shortest. A prefix word is scored like a word that
+    // reads the whole input, less what the keys it leaves cost (`rest_reading_costs`).
     const MAX_PREFIX_WORDS_TOTAL: usize = 8;
-    let mut prefix_words_added = 0usize;
+    let rest_costs = rest_reading_costs(&dag, cfg);
+    let mut prefix_words: Vec<(f32, CandidateItem)> = Vec::new();
     let mut prefix_ends: Vec<(usize, usize)> = Vec::new();
     for (idx, &(_, end)) in syl_bounds.iter().enumerate() {
         let syl_count = idx + 1;
@@ -822,7 +824,9 @@ pub fn decode_rich_with_user(
     prefix_ends.dedup_by_key(|x| x.0);
 
     for (end, syl_count) in prefix_ends {
-        if items.len() >= limit || prefix_words_added >= MAX_PREFIX_WORDS_TOTAL {
+        if items.len() + prefix_words.len() >= limit
+            || prefix_words.len() >= MAX_PREFIX_WORDS_TOTAL
+        {
             break;
         }
         let consumed = dag.raw_consumed_len(end);
@@ -832,51 +836,31 @@ pub fn decode_rich_with_user(
         let per_len_cap = if syl_count == 2 { 5 } else { 3 };
         let mut added_for_len = 0usize;
 
-        let mut direct_scored: Vec<(f32, String)> = Vec::new();
-        for sp in &spans_to[end] {
-            if sp.start != 0 || sp.abbrev_count > 0 {
-                continue;
-            }
-            let (text, score) = match sp.word {
-                SpanWord::Model(wid) => {
-                    let w = model.word_str(wid);
-                    if w.chars().count() < 2 {
-                        continue;
-                    }
-                    let lm = model.trigram_logp(ctx.h1, ctx.h2, wid);
-                    let bg_boost = active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, w));
-                    let s = lm
-                        + cfg.reading_weight * sp.reading_logp
-                        + sp.domain_boost
-                        + sp.user_boost
-                        + bg_boost
-                        - sp.penalty;
-                    (w.to_owned(), s)
-                }
-                SpanWord::UserOov(idx) => {
-                    let w = &oov_pool[idx];
-                    let lm = model.oov_transition_logp(ctx.h2);
-                    let bg_boost = active_user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, w));
-                    (w.clone(), lm + sp.user_boost + bg_boost - sp.penalty)
-                }
-            };
-            direct_scored.push((score, text));
-        }
+        let mut direct_scored: Vec<(f32, String)> = spans_to[end]
+            .iter()
+            .filter(|sp| sp.abbrev_count == 0)
+            .filter_map(|sp| {
+                let score = direct_span_score(model, &ctx, active_user, cfg, sp, &oov_pool)?;
+                Some((score, span_word_text(model, &oov_pool, sp.word).to_owned()))
+            })
+            .collect();
         direct_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, text) in direct_scored {
-            if items.len() >= limit
-                || prefix_words_added >= MAX_PREFIX_WORDS_TOTAL
+        for (score, text) in direct_scored {
+            if items.len() + prefix_words.len() >= limit
+                || prefix_words.len() >= MAX_PREFIX_WORDS_TOTAL
                 || added_for_len >= per_len_cap
             {
                 break;
             }
             if seen_items.insert((text.clone(), consumed)) {
-                items.push(CandidateItem {
-                    text,
-                    consumed_len: consumed,
-                    kind: CandidateKind::PrefixWord,
-                });
-                prefix_words_added += 1;
+                prefix_words.push((
+                    score - rest_costs[end],
+                    CandidateItem {
+                        text,
+                        consumed_len: consumed,
+                        kind: CandidateKind::PrefixWord,
+                    },
+                ));
                 added_for_len += 1;
             }
         }
@@ -909,23 +893,72 @@ pub fn decode_rich_with_user(
                 })
                 .collect();
             beam_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, text) in beam_cands {
-                if items.len() >= limit
-                    || prefix_words_added >= MAX_PREFIX_WORDS_TOTAL
+            for (score, text) in beam_cands {
+                if items.len() + prefix_words.len() >= limit
+                    || prefix_words.len() >= MAX_PREFIX_WORDS_TOTAL
                     || added_for_len >= 2
                 {
                     break;
                 }
                 if seen_items.insert((text.clone(), consumed)) {
-                    items.push(CandidateItem {
-                        text,
-                        consumed_len: consumed,
-                        kind: CandidateKind::PrefixWord,
-                    });
-                    prefix_words_added += 1;
+                    prefix_words.push((
+                        score - rest_costs[end],
+                        CandidateItem {
+                            text,
+                            consumed_len: consumed,
+                            kind: CandidateKind::PrefixWord,
+                        },
+                    ));
                     added_for_len += 1;
                 }
             }
+        }
+    }
+
+    // Tier 1b: the words that read as the whole input. Which three lead Tier 1 depends on the
+    // text before the caret, so the others are listed too: the homophones of spelled pinyin
+    // (`shishi` -> 实时, 时事) and the words an abbreviation stands for (`zc` -> 正常, 主持).
+    // The best of them share the `MAX_HEAD_ITEMS` candidates ahead of the single characters with
+    // Tier 1 and the prefix words, each list in its own order and the better score first, so that
+    // a common prefix word (`bzd` -> 不知) is not buried under rare whole-input words. The rest
+    // follow the single characters.
+    let mut whole_words =
+        whole_input_words(model, &dag, &ctx, active_user, cfg, &spans_to[dag.len], &oov_pool)
+            .into_iter()
+            .map(|(score, _, word)| (score, span_word_text(model, &oov_pool, word).to_owned()));
+    let mut whole_left = MAX_HEAD_ITEMS
+        .min(limit)
+        .saturating_sub(items.len() + prefix_words.len());
+    let mut prefix_words = prefix_words.into_iter().peekable();
+    let mut next_whole: Option<(f32, String)> = None;
+    while items.len() < limit {
+        if next_whole.is_none() && whole_left > 0 {
+            next_whole = whole_words
+                .by_ref()
+                .find(|(_, text)| !seen_items.contains(&(text.clone(), keys.len())));
+            if next_whole.is_none() {
+                whole_left = 0;
+            }
+        }
+        let prefix_first = match (prefix_words.peek(), &next_whole) {
+            (Some((prefix_score, _)), Some((whole_score, _))) => prefix_score >= whole_score,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if prefix_first {
+            items.extend(prefix_words.next().map(|(_, item)| item));
+        } else if let Some((_, text)) = next_whole.take() {
+            whole_left -= 1;
+            push_whole_word(
+                text,
+                keys.len(),
+                limit,
+                &mut items,
+                &mut seen_items,
+                &mut full_candidates,
+                &mut seen_full,
+            );
         }
     }
 
@@ -1013,6 +1046,22 @@ pub fn decode_rich_with_user(
         None
     };
 
+    // The whole-input words beyond the head of Tier 1b, within reach by paging.
+    for (_, text) in next_whole.into_iter().chain(whole_words) {
+        if items.len() >= limit {
+            break;
+        }
+        push_whole_word(
+            text,
+            keys.len(),
+            limit,
+            &mut items,
+            &mut seen_items,
+            &mut full_candidates,
+            &mut seen_full,
+        );
+    }
+
     inject_learned_english_rich(
         active_user,
         keys,
@@ -1030,6 +1079,216 @@ pub fn decode_rich_with_user(
         first_char_offset,
         first_syllable_len,
     }
+}
+
+/// The score in the current context of the multi-character word of `sp`, a span that starts the
+/// input (`None` for any other span).
+fn direct_span_score(
+    model: &Model,
+    ctx: &ContextState,
+    user: Option<&UserMemory>,
+    cfg: &DecoderConfig,
+    sp: &SpanEdge,
+    oov_pool: &[String],
+) -> Option<f32> {
+    if sp.start != 0 {
+        return None;
+    }
+    let abbrev_penalty = sp.abbrev_count as f32 * cfg.abbrev_penalty;
+    Some(match sp.word {
+        SpanWord::Model(wid) => {
+            let w = model.word_str(wid);
+            if w.chars().count() < 2 {
+                return None;
+            }
+            let lm = model.trigram_logp(ctx.h1, ctx.h2, wid);
+            let bg_boost = user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, w));
+            lm + cfg.reading_weight * sp.reading_logp + sp.domain_boost + sp.user_boost + bg_boost
+                - sp.penalty
+                - abbrev_penalty
+        }
+        SpanWord::UserOov(idx) => {
+            let w = &oov_pool[idx];
+            let lm = model.oov_transition_logp(ctx.h2);
+            let bg_boost = user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, w));
+            lm + sp.user_boost + bg_boost - sp.penalty - abbrev_penalty
+        }
+    })
+}
+
+fn span_word_text<'a>(model: &'a Model, oov_pool: &'a [String], word: SpanWord) -> &'a str {
+    match word {
+        SpanWord::Model(wid) => model.word_str(wid),
+        SpanWord::UserOov(idx) => &oov_pool[idx],
+    }
+}
+
+/// Candidates of the rich decoder ahead of its single characters: Tier 1, the prefix words and
+/// the best whole-input words.
+const MAX_HEAD_ITEMS: usize = 20;
+
+/// What a prefix word pays, next to a word that reads the whole input, for each unit (syllable
+/// or initial) of the keys it leaves: the rest takes another pick. About the language-model score
+/// of a common next word, so a frequent prefix word outranks a rare whole-input word, not a
+/// frequent one.
+const PREFIX_REST_UNIT_COST: f32 = 3.0;
+
+/// For each position, what the keys after it cost a candidate that stops there: for every unit
+/// of their cheapest reading `PREFIX_REST_UNIT_COST`, plus the abbreviation penalty a word that
+/// reads the whole input pays for the same unit.
+fn rest_reading_costs(dag: &PinyinDag, cfg: &DecoderConfig) -> Vec<f32> {
+    let mut costs = vec![f32::INFINITY; dag.len + 1];
+    costs[dag.len] = 0.0;
+    for pos in (0..dag.len).rev() {
+        for edge in &dag.edges_from[pos] {
+            let abbrev_penalty = match edge.kind {
+                DagEdgeKind::Exact(_) => 0.0,
+                DagEdgeKind::Abbrev(_) | DagEdgeKind::Abbrev2(_) => cfg.abbrev_penalty,
+            };
+            let cost = PREFIX_REST_UNIT_COST + abbrev_penalty + costs[edge.end];
+            costs[pos] = costs[pos].min(cost);
+        }
+    }
+    costs
+}
+
+/// Every lexicon word and learned user word that reads as the whole input, as (score in the
+/// current context, lexicon frequency, word), best first by score, then by frequency. A word with
+/// several readings appears once for each; the first is its best.
+fn whole_input_words(
+    model: &Model,
+    dag: &PinyinDag,
+    ctx: &ContextState,
+    user: Option<&UserMemory>,
+    cfg: &DecoderConfig,
+    spans: &[SpanEdge],
+    oov_pool: &[String],
+) -> Vec<(f32, f32, SpanWord)> {
+    let lexicon_freq = |entry: LexEntry| {
+        model.unigram_logp.get(entry.word_id as usize).copied().unwrap_or(-20.0) + entry.reading_logp
+    };
+    let mut words: Vec<(f32, f32, SpanWord)> = Vec::new();
+    // The spans of the beam search carry the learned words, the user and domain boosts and the
+    // fuzzy / typo readings, but only `max_span_word` lexicon words for each reading.
+    for sp in spans {
+        let Some(score) = direct_span_score(model, ctx, user, cfg, sp, oov_pool) else {
+            continue;
+        };
+        let freq = match sp.word {
+            SpanWord::Model(word_id) => lexicon_freq(LexEntry {
+                word_id,
+                reading_logp: sp.reading_logp,
+            }),
+            SpanWord::UserOov(_) => model.user_oov_unigram_logp(),
+        };
+        words.push((score, freq, sp.word));
+    }
+    // The lexicon has the rest: all the words of every way to read the typed keys.
+    for_each_whole_reading(dag, &mut |units| {
+        let abbrev_units = units.iter().filter(|u| !matches!(u, DagEdgeKind::Exact(_))).count();
+        let mut add = |entry: LexEntry| {
+            let word = model.word_str(entry.word_id);
+            let score = model.trigram_logp(ctx.h1, ctx.h2, entry.word_id)
+                + cfg.reading_weight * entry.reading_logp
+                + user.map_or(0.0, |u| u.active_bigram_boost(ctx.h2, word))
+                - abbrev_units as f32 * cfg.abbrev_penalty;
+            words.push((score, lexicon_freq(entry), SpanWord::Model(entry.word_id)));
+        };
+        if abbrev_units > 0 {
+            model.for_each_mixed(units, |entry| {
+                add(entry);
+                true
+            });
+            return;
+        }
+        let mut syls = [0; 6];
+        for (slot, unit) in syls.iter_mut().zip(units) {
+            if let DagEdgeKind::Exact(syl) = *unit {
+                *slot = syl;
+            }
+        }
+        if let Some(key) = pack_exact(&syls[..units.len()]) {
+            model.exact.lookup(key).iter().copied().for_each(&mut add);
+        }
+    });
+    let word_order = |word: SpanWord| match word {
+        SpanWord::Model(word_id) => (0, word_id as usize),
+        SpanWord::UserOov(idx) => (1, idx),
+    };
+    words.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| word_order(a.2).cmp(&word_order(b.2)))
+    });
+    words
+}
+
+/// Calls `visit` with every way to read the whole input as one word: 2..=6 units along the typed
+/// (not fuzzy / typo) edges of `dag`. As in `collect_spans`, a reading with an abbreviated unit
+/// does not cross an explicit separator; it has at most the four units `Model::for_each_mixed`
+/// indexes.
+fn for_each_whole_reading(dag: &PinyinDag, visit: &mut dyn FnMut(&[DagEdgeKind])) {
+    const MAX_UNITS: usize = 6;
+    const MAX_ABBREV_UNITS: usize = 4;
+    /// Keys of the longest syllable (`zhuang`).
+    const MAX_UNIT_KEYS: usize = 6;
+
+    fn walk(
+        dag: &PinyinDag,
+        pos: usize,
+        len: usize,
+        units: &mut [DagEdgeKind; MAX_UNITS],
+        abbreviated: bool,
+        crossed_explicit_sep: bool,
+        visit: &mut dyn FnMut(&[DagEdgeKind]),
+    ) {
+        let crossed = crossed_explicit_sep
+            || (len >= 1 && dag.explicit_boundary_before.get(pos).copied().unwrap_or(false));
+        for edge in &dag.edges_from[pos] {
+            let abbreviated = abbreviated || !matches!(edge.kind, DagEdgeKind::Exact(_));
+            let next_len = len + 1;
+            if abbreviated && (crossed || next_len > MAX_ABBREV_UNITS) {
+                continue;
+            }
+            units[len] = edge.kind;
+            if edge.end == dag.len {
+                if next_len >= 2 {
+                    visit(&units[..next_len]);
+                }
+            } else if next_len < MAX_UNITS
+                && dag.len - edge.end <= (MAX_UNITS - next_len) * MAX_UNIT_KEYS
+            {
+                walk(dag, edge.end, next_len, units, abbreviated, crossed, visit);
+            }
+        }
+    }
+
+    if dag.len > 0 {
+        walk(dag, 0, 0, &mut [DagEdgeKind::Abbrev(0); MAX_UNITS], false, false, visit);
+    }
+}
+
+/// Appends `text` as a candidate for the whole input unless it is listed already.
+fn push_whole_word(
+    text: String,
+    keys_len: usize,
+    limit: usize,
+    items: &mut Vec<CandidateItem>,
+    seen_items: &mut HashSet<(String, usize)>,
+    full_candidates: &mut Vec<String>,
+    seen_full: &mut HashSet<String>,
+) {
+    if !seen_items.insert((text.clone(), keys_len)) {
+        return;
+    }
+    if full_candidates.len() < limit && seen_full.insert(text.clone()) {
+        full_candidates.push(text.clone());
+    }
+    items.push(CandidateItem {
+        text,
+        consumed_len: keys_len,
+        kind: CandidateKind::Full,
+    });
 }
 
 fn learned_english_plain_outcome(

@@ -1290,6 +1290,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn single_char_view_lists_single_characters_only_with_real_model_if_present() {
+        let Some(model_path) = test_model_path() else {
+            return;
+        };
+        let model = Arc::new(ime_core::Model::load(&model_path).expect("load model"));
+        let mut engine = MobileEngine::from_parts(model, None);
+        engine.handle_char('z', false, "");
+        let full = engine.handle_char('c', false, "");
+        assert!(!full.single_char_mode);
+        // The words of `zc` beyond the head follow the single characters of `z`.
+        assert_eq!(full.candidates.len(), MAX_MOBILE_CANDIDATES);
+        assert!(full.candidates.last().is_some_and(|c| c.chars().count() == 2));
+
+        let chars = engine.handle_special_key(5, "");
+        assert!(chars.single_char_mode);
+        assert!(!chars.candidates.is_empty());
+        assert!(
+            chars.candidates.iter().all(|c| c.chars().count() == 1),
+            "{:?}",
+            chars.candidates
+        );
+
+        let back = engine.handle_special_key(5, "");
+        assert!(!back.single_char_mode);
+        assert_eq!(back.candidates, full.candidates);
+    }
+
     fn test_model_path() -> Option<PathBuf> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")

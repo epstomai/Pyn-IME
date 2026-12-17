@@ -496,8 +496,23 @@ impl Model {
 
     pub fn lookup_mixed(&self, units: &[DagEdgeKind], max_keep: usize, out: &mut Vec<LexEntry>) {
         out.clear();
+        if max_keep == 0 {
+            return;
+        }
+        self.for_each_mixed(units, |entry| {
+            if !out.iter().any(|x| x.word_id == entry.word_id) {
+                out.push(entry);
+            }
+            out.len() < max_keep
+        });
+    }
+
+    /// Calls `visit` with the lexicon readings of 2..=4 syllables that match `units` (spelled
+    /// syllables, initials and digraph initials), most frequent first, until it returns `false`.
+    /// A word with several matching readings is visited once for each.
+    pub fn for_each_mixed(&self, units: &[DagEdgeKind], mut visit: impl FnMut(LexEntry) -> bool) {
         let len = units.len();
-        if !(2..=4).contains(&len) || max_keep == 0 {
+        if !(2..=4).contains(&len) {
             return;
         }
         let mut letters = [0u8; 4];
@@ -545,14 +560,10 @@ impl Model {
                     continue;
                 }
             }
-            if out.iter().any(|x| x.word_id == e.word_id) {
-                continue;
-            }
-            out.push(LexEntry {
+            if !visit(LexEntry {
                 word_id: e.word_id,
                 reading_logp: e.reading_logp,
-            });
-            if out.len() >= max_keep {
+            }) {
                 break;
             }
         }

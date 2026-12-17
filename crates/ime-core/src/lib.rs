@@ -1836,6 +1836,294 @@ mod tests {
         assert!(!eng.convert("antig", 10).contains(&"antigravity".to_owned()));
     }
 
+    /// Five two-character words that all abbreviate to `zc`, and two single characters under `z`.
+    fn make_initials_toy_model() -> Model {
+        let words = [
+            "<bos>", "<eos>", "<pause>", "在", "这", "支持", "这次", "注册", "再次", "正常",
+        ];
+        let mut word_offsets = Vec::with_capacity(words.len() + 1);
+        let mut word_bytes = Vec::new();
+        for w in &words {
+            word_offsets.push(word_bytes.len() as u32);
+            word_bytes.extend_from_slice(w.as_bytes());
+        }
+        word_offsets.push(word_bytes.len() as u32);
+
+        let n = words.len();
+        let mut unigram_logp = vec![-8.0_f32; n];
+        unigram_logp[EOS_ID as usize] = -2.0;
+        unigram_logp[PAUSE_ID as usize] = -2.5;
+        for (id, logp) in [(3, -2.5), (4, -2.8), (5, -3.0), (6, -3.2), (7, -3.4), (8, -3.6), (9, -4.0)] {
+            unigram_logp[id] = logp;
+        }
+        let unigram_bow = vec![-0.2_f32; n];
+
+        let syl = |s: &str| syllable_id(s).unwrap();
+        let entry = |word_id: u32| LexEntry { word_id, reading_logp: 0.0 };
+        let exact = build_lex_table(
+            [
+                (pack_exact(&[syl("zai")]).unwrap(), entry(3)),
+                (pack_exact(&[syl("zhe")]).unwrap(), entry(4)),
+                (pack_exact(&[syl("zhi"), syl("chi")]).unwrap(), entry(5)),
+                (pack_exact(&[syl("zhe"), syl("ci")]).unwrap(), entry(6)),
+                (pack_exact(&[syl("zhu"), syl("ce")]).unwrap(), entry(7)),
+                (pack_exact(&[syl("zai"), syl("ci")]).unwrap(), entry(8)),
+                (pack_exact(&[syl("zheng"), syl("chang")]).unwrap(), entry(9)),
+            ]
+            .into_iter(),
+        );
+        let mut initial_chars: [Vec<LexEntry>; 26] = std::array::from_fn(|_| Vec::new());
+        initial_chars[(b'z' - b'a') as usize] = vec![entry(3), entry(4)];
+        let zc = pack_initials(&[b'z' - b'a', b'c' - b'a']).unwrap();
+        let abbrev_init = build_lex_table((5..=9).map(|id| (zc, entry(id))));
+
+        Model::from_parts(
+            word_offsets,
+            word_bytes,
+            unigram_logp,
+            unigram_bow,
+            exact,
+            initial_chars,
+            build_lex_table(std::iter::empty()),
+            abbrev_init,
+            vec![0u32; n + 1],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u32; 1],
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn rich_abbreviation_keeps_every_whole_input_lexicon_word_reachable() {
+        use crate::decoder::{decode_rich_with_user, CandidateKind};
+
+        let model = make_initials_toy_model();
+        let cfg = DecoderConfig::default();
+        // `zc` abbreviates five lexicon words. Which of them lead depends on the text before the
+        // caret, but none may be cut from the list by the concise three-candidate head.
+        for context in ["", "支持", "这次", "正常"] {
+            let out = decode_rich_with_user(&model, None, None, "zc", context, 50, &cfg);
+            let full: Vec<&str> = out
+                .items
+                .iter()
+                .take_while(|it| it.kind == CandidateKind::Full)
+                .map(|it| it.text.as_str())
+                .collect();
+            for want in ["支持", "这次", "注册", "再次", "正常"] {
+                assert!(full.contains(&want), "context {context:?}: {want} missing from {full:?}");
+                assert!(
+                    out.full_candidates.iter().any(|c| c == want),
+                    "context {context:?}: {want} missing from {:?}",
+                    out.full_candidates
+                );
+            }
+            // The single characters of the first letter still follow the full-span words.
+            assert_eq!(out.first_char_offset, Some(full.len()));
+            let chars = &out.items[full.len()..];
+            assert!(chars.iter().all(|it| it.kind == CandidateKind::PrefixChar && it.consumed_len == 1));
+            assert!(chars.iter().any(|it| it.text == "在"));
+        }
+        // `limit` still bounds the list.
+        assert_eq!(decode_rich_with_user(&model, None, None, "zc", "", 4, &cfg).items.len(), 4);
+    }
+
+    /// Twenty-five homophones read `zi ci`, most frequent first, of which the abbreviation table
+    /// stores twelve under `zc` (as the trained model does), and two single characters read `zi`.
+    fn make_whole_word_toy_model() -> (Model, Vec<String>) {
+        let homophones: Vec<String> = (0..25u32)
+            .map(|i| {
+                let ch = |cp: u32| char::from_u32(cp).unwrap();
+                format!("{}{}", ch(0x4E00 + 2 * i), ch(0x4E01 + 2 * i))
+            })
+            .collect();
+        let mut words = vec!["<bos>", "<eos>", "<pause>", "子", "字"];
+        words.extend(homophones.iter().map(String::as_str));
+        let mut word_offsets = Vec::with_capacity(words.len() + 1);
+        let mut word_bytes = Vec::new();
+        for w in &words {
+            word_offsets.push(word_bytes.len() as u32);
+            word_bytes.extend_from_slice(w.as_bytes());
+        }
+        word_offsets.push(word_bytes.len() as u32);
+
+        let n = words.len();
+        let mut unigram_logp = vec![-8.0_f32; n];
+        unigram_logp[EOS_ID as usize] = -2.0;
+        unigram_logp[PAUSE_ID as usize] = -2.5;
+        unigram_logp[3] = -2.5;
+        unigram_logp[4] = -2.8;
+        for i in 0..homophones.len() {
+            unigram_logp[5 + i] = -3.0 - 0.1 * i as f32;
+        }
+        let unigram_bow = vec![-0.2_f32; n];
+
+        let zi = syllable_id("zi").unwrap();
+        let ci = syllable_id("ci").unwrap();
+        let entry = |word_id: usize| LexEntry { word_id: word_id as u32, reading_logp: 0.0 };
+        let zi_ci = pack_exact(&[zi, ci]).unwrap();
+        let exact = build_lex_table(
+            [(pack_exact(&[zi]).unwrap(), entry(3)), (pack_exact(&[zi]).unwrap(), entry(4))]
+                .into_iter()
+                .chain((0..homophones.len()).map(|i| (zi_ci, entry(5 + i)))),
+        );
+        let mut initial_chars: [Vec<LexEntry>; 26] = std::array::from_fn(|_| Vec::new());
+        initial_chars[(b'z' - b'a') as usize] = vec![entry(3), entry(4)];
+        let zc = pack_initials(&[b'z' - b'a', b'c' - b'a']).unwrap();
+        let abbrev_init = build_lex_table((0..12).map(|i| (zc, entry(5 + i))));
+
+        let model = Model::from_parts(
+            word_offsets,
+            word_bytes,
+            unigram_logp,
+            unigram_bow,
+            exact,
+            initial_chars,
+            build_lex_table(std::iter::empty()),
+            abbrev_init,
+            vec![0u32; n + 1],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u32; 1],
+            Vec::new(),
+            Vec::new(),
+        );
+        (model, homophones)
+    }
+
+    #[test]
+    fn rich_whole_input_words_fill_the_head_and_overflow_after_single_chars() {
+        use crate::decoder::{decode_rich_with_user, CandidateKind};
+
+        let (model, words) = make_whole_word_toy_model();
+        let cfg = DecoderConfig::default();
+        // Spelled homophones (`zici`) and the words of an abbreviation (`zc`) alike: twenty
+        // whole-input words lead, the single characters follow, the other words come last.
+        for keys in ["zici", "zc"] {
+            let out = decode_rich_with_user(&model, None, None, keys, "", 250, &cfg);
+            let texts: Vec<&str> = out.items.iter().map(|it| it.text.as_str()).collect();
+            let off = out.first_char_offset.expect("single characters offered");
+            assert_eq!(texts[..off], words[..20], "{keys}: head");
+            let chars = out.items[off..]
+                .iter()
+                .take_while(|it| it.kind == CandidateKind::PrefixChar)
+                .count();
+            assert_eq!(texts[off..off + chars], ["子", "字"], "{keys}: single characters");
+            assert_eq!(texts[off + chars..], words[20..], "{keys}: overflow");
+            for (i, it) in out.items.iter().enumerate() {
+                let is_char = (off..off + chars).contains(&i);
+                assert_eq!(it.kind == CandidateKind::PrefixChar, is_char, "{keys}: {texts:?}");
+                assert_eq!(it.consumed_len, if is_char { keys.len() / 2 } else { keys.len() });
+            }
+            assert_eq!(out.full_candidates, words, "{keys}: legacy full-span list");
+
+            // `limit` still bounds the list.
+            let short = decode_rich_with_user(&model, None, None, keys, "", 10, &cfg);
+            assert_eq!(short.items.len(), 10, "{keys}");
+        }
+
+        // An input no single word reads as keeps the concise head of the cascade.
+        let long = decode_rich_with_user(&model, None, None, "zicizici", "", 250, &cfg);
+        let full = long.items.iter().filter(|it| it.kind == CandidateKind::Full).count();
+        assert!((1..=3).contains(&full), "{:?}", long.items);
+        assert!(long.items[..full].iter().all(|it| it.kind == CandidateKind::Full));
+    }
+
+    /// `bu zhi dao` read by five words of falling frequency, the prefix `bu zhi` by a common and
+    /// a rare word, and one single character read `bu`.
+    fn make_prefix_toy_model() -> Model {
+        let words = [
+            "<bos>", "<eos>", "<pause>", "布", "不知", "布置", "不知道", "步之道", "部制导",
+            "捕之盗", "补至稻",
+        ];
+        let mut word_offsets = Vec::with_capacity(words.len() + 1);
+        let mut word_bytes = Vec::new();
+        for w in &words {
+            word_offsets.push(word_bytes.len() as u32);
+            word_bytes.extend_from_slice(w.as_bytes());
+        }
+        word_offsets.push(word_bytes.len() as u32);
+
+        let n = words.len();
+        let mut unigram_logp = vec![-8.0_f32; n];
+        unigram_logp[EOS_ID as usize] = -2.0;
+        unigram_logp[PAUSE_ID as usize] = -2.5;
+        let freqs = [-4.0, -3.0, -8.0, -2.5, -4.0, -5.0, -9.5, -10.0];
+        unigram_logp[3..].copy_from_slice(&freqs);
+        let unigram_bow = vec![-0.2_f32; n];
+
+        let [bu, zhi, dao] = ["bu", "zhi", "dao"].map(|s| syllable_id(s).unwrap());
+        let entry = |word_id: u32| LexEntry { word_id, reading_logp: 0.0 };
+        let exact = build_lex_table(
+            [
+                (pack_exact(&[bu]).unwrap(), entry(3)),
+                (pack_exact(&[bu, zhi]).unwrap(), entry(4)),
+                (pack_exact(&[bu, zhi]).unwrap(), entry(5)),
+            ]
+            .into_iter()
+            .chain((6..=10).map(|id| (pack_exact(&[bu, zhi, dao]).unwrap(), entry(id)))),
+        );
+
+        Model::from_parts(
+            word_offsets,
+            word_bytes,
+            unigram_logp,
+            unigram_bow,
+            exact,
+            std::array::from_fn(|_| Vec::new()),
+            build_lex_table(std::iter::empty()),
+            build_lex_table(std::iter::empty()),
+            vec![0u32; n + 1],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u32; 1],
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn rich_head_orders_prefix_words_and_whole_input_words_by_score() {
+        use crate::decoder::{decode_rich_with_user, CandidateKind};
+
+        let model = make_prefix_toy_model();
+        let out = decode_rich_with_user(
+            &model,
+            None,
+            None,
+            "buzhidao",
+            "",
+            250,
+            &DecoderConfig::default(),
+        );
+        let listed: Vec<(&str, CandidateKind, usize)> = out
+            .items
+            .iter()
+            .map(|it| (it.text.as_str(), it.kind, it.consumed_len))
+            .collect();
+        // The three best words stay first. After them the common prefix word 不知 leads the rare
+        // whole-input words, which in turn lead the rare prefix word 布置: a prefix word pays
+        // for the keys it leaves.
+        assert_eq!(
+            listed,
+            [
+                ("不知道", CandidateKind::Full, 8),
+                ("步之道", CandidateKind::Full, 8),
+                ("部制导", CandidateKind::Full, 8),
+                ("不知", CandidateKind::PrefixWord, 5),
+                ("捕之盗", CandidateKind::Full, 8),
+                ("补至稻", CandidateKind::Full, 8),
+                ("布置", CandidateKind::PrefixWord, 5),
+                ("布", CandidateKind::PrefixChar, 2),
+            ]
+        );
+        assert_eq!(out.first_char_offset, Some(7));
+    }
+
     #[test]
     fn zero_context_single_syllable_ranks_by_unigram_prior() {
         let model = Arc::new(make_toy_model());

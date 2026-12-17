@@ -1,4 +1,4 @@
-//! Fuzzy pinyin, typo correction and next-word prediction on the real model
+//! Fuzzy pinyin, typo correction, abbreviations and next-word prediction on the real model
 //! (`models/ime_model.bin` + `models/reranker.bin`). Skipped when the models are absent.
 
 use std::collections::HashSet;
@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use ime_core::decoder::{
-    decode_rich_with_user, decode_with_user, predict_next_words, DecoderConfig,
+    decode_rich_with_user, decode_with_user, predict_next_words, CandidateItem, CandidateKind,
+    DecoderConfig, RichDecodeOutcome,
 };
 use ime_core::{FuzzyRules, LearnConfig, Model, Reranker, UserMemory};
 
@@ -212,4 +213,76 @@ fn predict_next_words_adds_learned_continuations() {
         after_rank <= 1 && after_rank < before_rank,
         "before {before:?}, after {after:?}"
     );
+}
+
+/// The whole-input candidates ahead of the single characters, and those after them.
+fn whole_words<'a>(rich: &'a RichDecodeOutcome) -> (Vec<&'a str>, Vec<&'a str>) {
+    let text = |c: &'a CandidateItem| c.text.as_str();
+    let head = rich.items.iter().take_while(|c| c.kind == CandidateKind::Full);
+    let tail = rich.items.iter().rev().take_while(|c| c.kind == CandidateKind::Full);
+    let mut tail: Vec<&str> = tail.map(text).collect();
+    tail.reverse();
+    (head.map(text).collect(), tail)
+}
+
+#[test]
+fn whole_input_words_stay_reachable_whatever_the_context() {
+    let Some(m) = models() else { return };
+    let cfg = DecoderConfig::default();
+    let rich = |keys: &str, context: &str| {
+        decode_rich_with_user(&m.model, Some(&m.reranker), None, keys, context, 250, &cfg)
+    };
+
+    // `zc` reads as 正常, 支持, 这次, 注册 ...; the text before the caret decides which three lead
+    // (正常 is not among them after `，` or `这个问题`), and the others must stay in the list
+    // instead of giving way to the single characters of `z`.
+    for context in ["", "，", "我", "今天", "感谢", "我们的", "这个问题", "一切"] {
+        let out = rich("zc", context);
+        let (head, tail) = whole_words(&out);
+        assert_eq!(head.len(), 20, "context {context:?}: {head:?}");
+        assert_eq!(out.first_char_offset, Some(20), "context {context:?}");
+        assert!(head.contains(&"正常"), "context {context:?}: {head:?}");
+        assert!(!tail.is_empty(), "context {context:?}: no words after the single characters");
+    }
+    // The three leading candidates are those of the beam search.
+    let out = rich("zc", "");
+    let (head, tail) = whole_words(&out);
+    assert_eq!(head[..3], ["这次", "支持", "注册"]);
+    // The lexicon stores twelve words under `zc`; the others are whole words all the same.
+    for want in ["主持", "最初", "早餐", "赞成"] {
+        assert!(head.contains(&want) || tail.contains(&want), "{want}: {head:?} {tail:?}");
+    }
+
+    // Spelled pinyin lists its homophones ahead of the single characters.
+    let out = rich("shishi", "");
+    let (head, _) = whole_words(&out);
+    assert_eq!(head[..3], ["事实", "试试", "实施"]);
+    assert_eq!(head.len(), 20);
+    for want in ["实时", "时事", "史诗"] {
+        assert!(head.contains(&want), "{want}: {head:?}");
+    }
+    assert!(out.items[20..].iter().any(|c| c.kind == CandidateKind::PrefixChar && c.text == "是"));
+
+    // A common prefix word is not buried under rare whole-input words: `bzd` lists 不知 and 帮助
+    // right after its three leading candidates, and twenty candidates in all ahead of the
+    // single characters.
+    let out = rich("bzd", "");
+    let texts: Vec<&str> = out.items.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts[..3], ["不知道", "标准的", "不值得"]);
+    for want in ["不知", "帮助"] {
+        let at = out
+            .items
+            .iter()
+            .position(|c| c.kind == CandidateKind::PrefixWord && c.text == want);
+        assert!(at.is_some_and(|at| at < 6), "{want} at {at:?}: {:?}", &texts[..10]);
+    }
+    assert_eq!(out.first_char_offset, Some(20));
+    assert!(texts[..20].contains(&"捕捉到"), "{:?}", &texts[..20]);
+
+    // A sentence no single word reads as keeps its three full-span candidates.
+    let out = rich("jintiantianqizenmeyang", "");
+    let full = out.items.iter().filter(|c| c.kind == CandidateKind::Full).count();
+    assert_eq!(full, 3, "{:?}", &out.items[..8]);
+    assert!(out.items[..3].iter().all(|c| c.kind == CandidateKind::Full));
+    assert_eq!(out.items[0].text, "今天天气怎么样");
 }

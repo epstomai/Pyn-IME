@@ -1223,8 +1223,7 @@ impl SessionController {
     }
 
     pub fn current_page(&self) -> (usize, usize, &[String], usize) {
-        let view_start = self.active_view_start();
-        let view = &self.candidates[view_start..];
+        let view = self.all_candidates();
         if view.is_empty() {
             return (0, 0, &[], 0);
         }
@@ -1277,8 +1276,7 @@ impl SessionController {
     }
 
     pub fn all_candidates(&self) -> &[String] {
-        let view_start = self.active_view_start();
-        &self.candidates[view_start..]
+        &self.candidates[self.active_view_start()..self.active_view_end()]
     }
 
     pub fn pick_candidate(&mut self, rel_idx: usize) -> KeyAction {
@@ -1509,12 +1507,32 @@ impl SessionController {
         0
     }
 
+    /// End of the active view. The single-character view holds the run of single characters at
+    /// `first_char_offset` and nothing listed after them (the whole-input words beyond the head
+    /// of the list).
+    fn active_view_end(&self) -> usize {
+        let start = self.active_view_start();
+        let chars = self.choices.get(start..).map_or(0, |tail| {
+            tail.iter()
+                .take_while(|c| c.kind == WireCandidateKind::PrefixChar)
+                .count()
+        });
+        if start > 0 && chars > 0 {
+            start + chars
+        } else {
+            self.candidates.len()
+        }
+    }
+
     fn active_view_len(&self) -> usize {
-        self.candidates.len().saturating_sub(self.active_view_start())
+        self.active_view_end() - self.active_view_start()
     }
 
     fn active_choice_at(&self, rel_idx: usize) -> Option<WireCandidate> {
         let abs = self.active_view_start().checked_add(rel_idx)?;
+        if abs >= self.active_view_end() {
+            return None;
+        }
         self.choices.get(abs).cloned()
     }
 

@@ -860,6 +860,69 @@ mod tests {
     }
 
     #[test]
+    fn single_char_view_holds_only_the_single_characters() {
+        use crate::protocol::{WireCandidate, WireCandidateKind};
+
+        let item = |text: &str, consumed_len: usize, kind: WireCandidateKind| WireCandidate {
+            text: text.into(),
+            consumed_len,
+            kind,
+        };
+        let mut s = SessionController::new();
+        let none = KeyModifiers::default();
+        for ch in "zc".chars() {
+            s.handle_key(KeyEvent::Char(ch), none);
+        }
+        // The decoder lists the whole-input words beyond the head after the single characters.
+        s.set_rich_candidates(
+            vec![
+                item("支持", 2, WireCandidateKind::Full),
+                item("正常", 2, WireCandidateKind::Full),
+                item("在", 1, WireCandidateKind::PrefixChar),
+                item("这", 1, WireCandidateKind::PrefixChar),
+                item("再", 1, WireCandidateKind::PrefixChar),
+                item("主持", 2, WireCandidateKind::Full),
+                item("赞成", 2, WireCandidateKind::Full),
+            ],
+            Some("z'c".into()),
+            Some(2),
+            1,
+        );
+        assert_eq!(s.all_candidates().len(), 7);
+
+        // Tab: the single characters and nothing else, however the view is walked.
+        s.handle_key(KeyEvent::Tab, none);
+        assert!(s.is_single_char_mode());
+        assert_eq!(s.all_candidates(), ["在", "这", "再"]);
+        let (page_idx, total_pages, page, selected) = s.current_page();
+        assert_eq!((page_idx, total_pages, selected), (0, 1, 0));
+        assert_eq!(page, ["在", "这", "再"]);
+        for want in ["这", "再", "在"] {
+            s.handle_key(KeyEvent::Down, none);
+            assert_eq!(s.highlighted_candidate().as_deref(), Some(want));
+        }
+        s.handle_key(KeyEvent::Up, none);
+        assert_eq!(s.highlighted_candidate().as_deref(), Some("再"));
+        assert_eq!(s.pick_candidate(3), KeyAction::ConsumedNoChange);
+        assert!(s.is_single_char_mode());
+
+        // Tab again: the full list, the later whole-input words within reach.
+        s.handle_key(KeyEvent::Tab, none);
+        assert!(!s.is_single_char_mode());
+        assert_eq!(s.all_candidates().len(), 7);
+        assert_eq!(s.all_candidates()[5..], ["主持", "赞成"]);
+
+        // A single character picked from the view locks its syllable as before.
+        s.handle_key(KeyEvent::Tab, none);
+        assert_eq!(
+            s.handle_key(KeyEvent::Digit(2), none),
+            KeyAction::UpdateComposition { need_convert: true }
+        );
+        assert_eq!(s.locked_text(), "这");
+        assert_eq!(s.keys(), "c");
+    }
+
+    #[test]
     fn session_segment_locking_brackets_tab_and_wire_compat() {
         use crate::protocol::{WireCandidate, WireCandidateKind};
 
